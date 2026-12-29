@@ -11537,6 +11537,205 @@ def patch_exec_argument_size(fk: FilesetKernel) -> None:
         fk.patch_u32(f"bsd.exec_{name}", va, insn, expected_insn=expected, note=note)
 
 
+def patch_plugin_hosts(fk: FilesetKernel, cave_dir: Path) -> None:
+    """Run Apple's programs that load plug-ins of other developers without pointer signing, as macOS does.
+
+    Compiles `kernel_caves/plugin_host_cave.c` and connects it to load_machfile(), exec_mach_imgact() and
+    ipc_policy_for_task(). MACOSONIPAD_PLUGIN_HOSTS sets kern.plugin_hosts at the start (0 = off, 1 = on).
+    """
+    import json
+    import os
+    from .config import resolve_symmap_path
+
+    sm = json.loads(resolve_symmap_path(fk.source_path).read_text())
+    syms = sm.get("symbols", sm)
+    copy_entitlement = "__ZN12IOUserClient26copyClientEntitlementVnodeEP5vnodexPKc"
+    release = (  # object->release(), as after every copyClientEntitlementVnode()
+        0xF9400010,  # ldr   x16, [x0]
+        0xAA0003F1,  # mov   x17, x0
+        0xF2F9B431,  # movk  x17, #0xcda1, lsl #48
+        0xDAC11A30,  # autda x16, x17
+        0xF8428E08,  # ldr   x8, [x16, #0x28]!
+    )
+
+    def words(va: int, n: int) -> list[int]:
+        return list(struct.unpack(f"<{n}I", fk.read_bytes(va, 4 * n)))
+
+    def one(name: str, size: int, pattern: tuple, what: str) -> int:
+        start = syms[name]
+        code = words(start, size // 4)
+        hits = [
+            i
+            for i in range(len(code) - len(pattern) + 1)
+            if all(p is None or p == w for p, w in zip(pattern, code[i:]))
+        ]
+        if len(hits) != 1:
+            raise LookupError(f"{name}: expected 1 {what}, found {len(hits)}")
+        return start + 4 * hits[0]
+
+    # load_machfile(): x20 = imgp, x24 = result, x21 = map
+    begin = one(
+        "_load_machfile",
+        0x5F0,
+        (
+            0xA904E7E8,  # stp   x8, x25, [sp, #0x48]     current task, header
+            0x53037F89,  # lsr   w9, w28, #3              result->is_64bit_addr = ip_flags & IMGPF_IS_64BIT_ADDR
+            0x79408B0A,  # ldrh  w10, [x24, #0x44]
+        ),
+        "begin",
+    ) + 4
+    flags = one(
+        "_load_machfile",
+        0x5F0,
+        (
+            0xB9404A89,  # ldr   w9, [x20, #0x48]
+            0x531D7D29,  # lsr   w9, w9, #29
+            0x121E0139,  # and   w25, w9, #4              PMAP_CREATE_DISABLE_JOP = ip_flags & IMGPF_NOJOP
+        ),
+        "choice of the flags of the address space",
+    )
+    loaded = one(
+        "_load_machfile",
+        0x5F0,
+        (
+            0x34000060,  # cbz   w0, +0xc                 parse_machfile() == LOAD_SUCCESS
+            0xF9017E95,  # str   x21, [x20, #0x2f8]       imgp->ip_free_map = map
+            None,
+            0xAA1403E0,  # mov   x0, x20
+            0x52800001,  # mov   w1, #0                   exec_check_security_entitlement(imgp, HARDENED_PROCESS)
+        ),
+        "end of the loading",
+    ) + 12
+    if not 0 < flags - begin < 0x40 or loaded < flags:
+        raise LookupError("load_machfile does not do its work in the known order")
+    # exec_mach_imgact(): result is at sp + 0x80, its thread state at +0x98 and the size of that at +0xa0
+    one("_exec_mach_imgact", 0x1100, (0x910203E4,), "place of the result (add x4, sp, #0x80)")
+    one("_exec_mach_imgact", 0x1100, (0xF9408FE1, None, 0xF94093E2, 0xF9008FFF), "release of the thread state")
+    region = one(
+        "_exec_mach_imgact",
+        0x1100,
+        (
+            0xF940D2C8,  # ldr   x8, [x22, #0x1a0]
+            0xB9400508,  # ldr   w8, [x8, #4]
+            0x6B14011F,  # cmp   w8, w20                  cpu_type() == CPU_TYPE_ARM64
+            0x52000348,  # eor   w8, w26, #1              the program is arm64e
+            0x1A9F0508,  # csinc w8, w8, wzr, eq
+            None,        # tbnz  w8, #0, <no arm64e>
+        ),
+        "choice of the shared region",
+    )
+    old_branch = fk.read_u32(region + 20)
+    if old_branch & 0xFFF8001F != 0x37000008 or fk.read_u32(region + 24) != 0xB945C6A8:  # ldr w8, [x21, #0x5c4]
+        raise LookupError("exec_mach_imgact chooses the shared region in another way")
+    # ipc_policy_for_task(): x19 = task, w0 = task_ro_flags_get(task)
+    policy = one(
+        "_ipc_policy_for_task",
+        0x80,
+        (
+            0x7219001F,  # tst   w0, #0x80                TFRO_PLATFORM
+            0x1A8A1129,  # csel  w9, w9, w10, ne
+            0x53047D08,  # lsr   w8, w8, #4
+        ),
+        "choice of the rules for a program of Apple",
+    ) + 4
+    if fk.read_u32(syms["_ipc_policy_for_task"] + 0x20) != 0xAA0003F3:  # mov x19, x0
+        raise LookupError("ipc_policy_for_task does not keep the task in x19")
+    # The fields that the cave uses
+    one("_machdep_ptrauth_enabled", 0x40, (0x394D6008,), "read of task->disable_user_jop (ldrb w8, [x0, #0x358])")
+    if words(syms["_csblob_get_platform_binary"], 2)[1] != 0x39437008:  # ldrb w8, [x0, #0xdc]
+        raise LookupError("struct cs_blob has csb_platform_binary somewhere else")
+    check = words(syms["_exec_check_security_entitlement"], 0x38)
+    at = [i for i in range(len(check) - 6) if tuple(check[i : i + 4]) == release[:4] and check[i + 4] == release[4]]
+    if len(at) != 2 or 0xF9401260 not in check or 0xF9404A61 not in check:  # ldr x0, [x19, #0x20]; ldr x1, [x19, #0x90]
+        raise LookupError("exec_check_security_entitlement does not ask for a right in the known way")
+    checker = "_exec_check_security_entitlement"
+    false_ref = one(checker, 0xE0, (0xF9450AA8, 0xEB08029F), "comparison with kOSBooleanFalse")
+    adrp = next((w for w in check if w & 0x9F00001F == 0x90000015), None)  # adrp x21, page
+    if adrp is None:
+        raise LookupError("no page of kOSBooleanFalse")
+    adrp_va = syms[checker] + 4 * check.index(adrp)
+    imm = ((adrp >> 5) & 0x7FFFF) << 2 | (adrp >> 29) & 3
+    imm -= (imm & (1 << 20)) << 1
+    boolean_false = (adrp_va & ~0xFFF) + (imm << 12) + ((fk.read_u32(false_ref) >> 10) & 0xFFF) * 8
+    if boolean_false != syms["_kOSBooleanFalse"]:
+        raise LookupError("kOSBooleanFalse is somewhere else")
+
+    src = cave_dir / "plugin_host_cave.c"
+    code_budget, data_budget = 0x600, 0x70
+    bb = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
+    if bb is None or "__TEXT_EXEC" not in bb.segments:
+        raise LookupError("no AppleConvergedIPCBBControl to take the code")
+    # Behind fdesc_cave, registered in _allocated_caves so that kextport skips these pages
+    code_va = (bb.segments["__TEXT_EXEC"].vmaddr + 0x16000 + 15) & ~15
+    fk._allocated_caves.append((code_va, code_va + code_budget))
+    data_va = fk.allocate_data_cave(data_budget, align=16)
+    code, cave, bss = compile_cave(
+        src,
+        code_va=code_va,
+        data_va=data_va,
+        externals={
+            "csvnode_get_blob": syms["_csvnode_get_blob"],
+            "csblob_get_identity": syms["_csblob_get_identity"],
+            "copy_entitlement": syms[copy_entitlement],
+            "vm_map_deallocate": syms["_vm_map_deallocate"],
+            "kfree_ext": syms["_kfree_ext"],
+            "sysctl_register_oid": syms["_sysctl_register_oid"],
+            "sysctl_handle_int": syms["_sysctl_handle_int"],
+            "k_heap_data": syms["_KHEAP_DATA_PRIVATE"],
+            "k_boolean_false": boolean_false,
+            "k_sysctl_kern_children": syms["_sysctl__kern_children"],
+            "load_machfile_begin": begin,
+            "ipc_policy_resume": policy + 4,
+        },
+        defines={"PLUGIN_HOSTS_DEFAULT": int(os.environ.get("MACOSONIPAD_PLUGIN_HOSTS", "0"))},
+    )
+    if len(code) > code_budget or bss > data_budget:
+        raise RuntimeError(
+            f"plugin_host_cave exceeded budget: code={len(code):#x}/{code_budget:#x}, bss={bss:#x}/{data_budget:#x}"
+        )
+    fk.patch_bytes(
+        "cave.plugin_host_code",
+        code_va,
+        code,
+        note=f"Compiled {src.name} ({len(code)} B code @ {code_va:#x}, {bss} B bss @ {data_va:#x})",
+    )
+    fk.patch_u32(
+        "bsd.exec_plugin_host_before",
+        flags,
+        fk.encode_b(flags, cave["cave_plugin_host_before"], link=True),
+        expected_insn=0xB9404A89,
+        note="A plug-in host that has been started before gets an address space without pointer signing",
+    )
+    fk.patch_u32(
+        "bsd.exec_plugin_host_loaded",
+        loaded,
+        fk.encode_b(loaded, cave["cave_plugin_host_loaded"], link=True),
+        expected_insn=0xAA1403E0,
+        note="Load a program again without pointer signing if it turns out to be a plug-in host",
+    )
+    fk.patch_bytes(
+        "bsd.exec_shared_region_nojop",
+        region,
+        struct.pack("<2I", 0xB9404A68, fk.encode_b(region + 4, region + 20)),  # ldr w8, [x19, #0x48]
+        expected=struct.pack("<2I", 0xF940D2C8, 0xB9400508),
+        note="An arm64e program without pointer signing uses the shared region like an arm64 program",
+    )
+    fk.patch_u32(
+        "bsd.exec_shared_region_nojop",
+        region + 20,
+        old_branch | 31 << 19,  # tbnz w8, #31, <no arm64e>
+        expected_insn=old_branch,
+        note="IMGPF_NOJOP decides, not the type of the program",
+    )
+    fk.patch_u32(
+        "ipc.policy_plugin_host",
+        policy,
+        fk.encode_b(policy, cave["cave_plugin_host_policy"]),
+        expected_insn=0x1A8A1129,
+        note="Plug-in hosts are opted out of the strict Mach message rules (task_disable_mach_hardening)",
+    )
+
+
 def patch_timer_tiers(fk: FilesetKernel) -> None:
     """Let the timers of the two lowest latency tiers fire on time, as on macOS.
 
@@ -14986,6 +15185,11 @@ def _apply_all_kernel_patches_inner(
     if va47_enabled and os.environ.get("MACOSONIPAD_ROSETTA", "1") == "1":
         patch_rosetta(fk, Path(cave_src).parent)
     patch_ipc_policy_for_task_simulated(fk)
+    if not restore_ramdisk:
+        try:
+            patch_plugin_hosts(fk, Path(cave_src).parent)
+        except LookupError as e:
+            print(f"  WARNING: patch_plugin_hosts skipped: {e}")
     patch_cs_validation_category_fallback(fk)
     if not restore_ramdisk:
         patch_sysv_shm(fk, tbl_va, sc_map, Path(cave_src).parent)
