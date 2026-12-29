@@ -3,6 +3,7 @@
 so moving the iPad directly to the Mac's USB-C DFU port works even while RP2350 remains plugged in!)."""
 
 import argparse
+import os
 import re
 import sys
 import time
@@ -121,4 +122,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    rc = main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # The iPad has just left the bus. libusb_exit(), called by pyusb at exit, can deadlock with the hotplug thread of
+    # libusb that handles this, and the start would wait forever. There is nothing left to clean up, so leave directly.
+    os._exit(rc)

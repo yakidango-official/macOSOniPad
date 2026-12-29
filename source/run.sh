@@ -330,6 +330,8 @@ verify_bootset() {
         sha="$(shasum -a 256 "$bd/iBSS.patched.raw" | awk '{print $1}')"
         [ "$sha" = "$EXPECTED_J417_IBSS_SHA256" ] || \
             die "$set iBSS.patched.raw SHA-256 mismatch: got $sha, expected $EXPECTED_J417_IBSS_SHA256 (verified 22G100 EKEY-only iBSS)"
+    elif ! LC_ALL=C grep -aq 'iBoot-11881\.' "$bd/iBSS.patched.raw"; then
+        die "$set iBSS.patched.raw is not the 22G100 iBoot-11881 (run scripts/fetch-firmware.sh, then ./start.sh rebuild)"
     fi
 
     # Verify kernelcache.img4 uses iBoot-11881-compatible LZFSE (bvx2) without incompatible PAYP
@@ -986,7 +988,8 @@ cmd_boot_nvme() {
 
     if [ "$from_recovery" -eq 0 ]; then
         info "Uploading iBSS-stick.patched.raw ($set) to pwned DFU (NVMe fsboot)..."
-        "$PYTHON" "$SEND_IBSS" "$bd/iBSS-stick.patched.raw" --pwned-timeout 120
+        "$PYTHON" "$SEND_IBSS" "$bd/iBSS-stick.patched.raw" --pwned-timeout 120 || \
+            die "iBSS upload failed (no iPad in pwned DFU?)."
         info "Waiting for iBoot-11881 Recovery mode..."
         wait_recovery 45 || die "Timed out waiting for Recovery mode after iBSS-stick upload."
         sleep 1
@@ -1139,7 +1142,8 @@ cmd_ibss() {
     [ -f "$SEND_IBSS" ] || die "Missing $SEND_IBSS"
 
     info "Uploading verified 22G100 iBSS ($set) to pwned DFU (works on RP2350 or direct Mac USB-C!)..."
-    "$PYTHON" "$SEND_IBSS" "$bd/iBSS.patched.raw" --pwned-timeout 120
+    "$PYTHON" "$SEND_IBSS" "$bd/iBSS.patched.raw" --pwned-timeout 120 || \
+        die "iBSS upload failed (no iPad in pwned DFU?)."
     info "Waiting for iBoot-11881 Recovery mode..."
     wait_recovery 45 || die "Timed out waiting for Recovery mode after iBSS upload."
     sleep 1
