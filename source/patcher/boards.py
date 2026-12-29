@@ -135,6 +135,16 @@ def get_board(board: str) -> BoardSpec:
     return BOARDS[key]
 
 
+def ramdisk_bootargs(spec: BoardSpec) -> str:
+    """Board-specific boot-args added to the installer ramdisk ("" = none).
+
+    A12X: the exploit re-enters SecureROM, which initializes the USB-C port controller (ACE) a second
+    time; from then on it no longer reports the cable, and the kernel keeps USB off. Force USB 2.0
+    device mode instead of waiting for it (first argument: device controller, second: host off).
+    """
+    return "force-usb2-device=1 force-usb-device=1" if spec.soc == "A12X" else ""
+
+
 def _parse_hex_id(val: int | str) -> int:
     if isinstance(val, int):
         return val
