@@ -10,6 +10,8 @@ from __future__ import annotations
 import struct
 from pathlib import Path
 
+from capstone import CS_ARCH_ARM64, CS_MODE_ARM, Cs
+
 from .kcc import compile_cave
 from .macho_fileset import FilesetKernel
 
@@ -7684,7 +7686,116 @@ def patch_sep_quiesce_unbooted(fk: FilesetKernel) -> None:
             )
 
 
-def patch_s2idle_sleep(fk: FilesetKernel) -> None:
+def _find_iocpu_sleep_sites(fk: FilesetKernel) -> dict[str, int]:
+    """Find in IOCPUSleepKernel() what kernel_caves/s2idle_cave.c needs.
+
+    The function logs trace point 0x19 as the last step before the boot CPU goes to sleep and 0x23 as the first one
+    after it. The step before 0x19 is console_suspend(), where a second try has to begin.
+    """
+    te = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+    code = bytes(fk.buf[te.fileoff : te.fileoff + te.filesize])
+
+    def bl_target(va: int) -> int | None:
+        w = fk.read_u32(va)
+        if (w & 0xFC000000) != 0x94000000:
+            return None
+        imm26 = w & 0x03FFFFFF
+        return va + ((imm26 ^ (1 << 25)) - (1 << 25)) * 4
+
+    hits: list[tuple[int, int, int]] = []
+    mov_19 = struct.pack("<I", 0x52800321)  # mov w1, #0x19
+    pos = code.find(mov_19)
+    while pos >= 0:
+        va = te.vmaddr + pos
+        trace_point = bl_target(va + 4) if pos % 4 == 0 else None
+        if trace_point is not None:
+            for d in range(8, 0x200, 4):
+                if fk.read_u32(va + d) == 0x52800461 and bl_target(va + d + 4) == trace_point:  # mov w1, #0x23
+                    hits.append((va, va + d, trace_point))
+                    break
+        pos = code.find(mov_19, pos + 1)
+    if len(hits) != 1:
+        raise LookupError(f"Expected 1 IOCPUSleepKernel with trace points 0x19 and 0x23, got {len(hits)}")
+    before, after, trace_point = hits[0]
+
+    # adrp xN; mov w8, #1; strb w8, [xN, #imm]; mov w0, #0; bl console_suspend; mov x0, x19; mov w1, #0x19
+    lead = [fk.read_u32(before - 0x18 + 4 * i) for i in range(6)]
+    if not (
+        (lead[0] & 0x9F000000) == 0x90000000
+        and lead[1] == 0x52800028
+        and (lead[2] & 0xFFC0001F) == 0x39000008
+        and ((lead[2] >> 5) & 0x1F) == (lead[0] & 0x1F)
+        and lead[3] == 0x52800000
+        and (lead[4] & 0xFC000000) == 0x94000000
+        and lead[5] == 0xAA1303E0
+    ):
+        raise LookupError(f"Unexpected code before trace point 0x19 at {before:#x}")
+
+    # A second try jumps back to this place, so everything it needs must still be in registers that calls preserve.
+    md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+    md.detail = True
+    for va in range(before + 8, after + 8, 4):
+        ins = next(md.disasm(fk.read_bytes(va, 4), va), None)
+        written = {ins.reg_name(r) for r in ins.regs_access()[1]} if ins else {"?"}
+        if ins is None or written & ({f"{c}{n}" for c in "wx" for n in range(19, 30)} | {"fp", "sp"}):
+            raise LookupError(f"IOCPUSleepKernel changes {sorted(written)} at {va:#x} while the boot CPU sleeps")
+
+    # ml_set_is_quiescing(false): adrp xM; str wzr, [xM, #imm]; dmb ish
+    is_quiescing = None
+    for va in range(after - 0x40, after, 4):
+        w0, w1 = fk.read_u32(va), fk.read_u32(va + 4)
+        if (
+            (w0 & 0x9F000000) == 0x90000000
+            and (w1 & 0xFFC0001F) == 0xB900001F
+            and ((w1 >> 5) & 0x1F) == (w0 & 0x1F)
+            and fk.read_u32(va + 8) == 0xD5033BBF
+        ):
+            imm21 = (((w0 >> 5) & 0x7FFFF) << 2) | ((w0 >> 29) & 3)
+            is_quiescing = (va & ~0xFFF) + (((imm21 ^ (1 << 20)) - (1 << 20)) << 12) + ((w1 >> 10) & 0xFFF) * 4
+            break
+    if is_quiescing is None:
+        raise LookupError(f"Could not locate ml_set_is_quiescing(false) before {after:#x}")
+
+    # IOLog and a text with two numbers. log show knows only the texts that the kernel has already.
+    calls = []
+    for text in (b"PMRD: component trace point 0x%02x data 0x%08x\n\x00", b"gIOLastWakeAbsTime: %lld\n\x00"):
+        text_va = fk.find_cstring(text, "com.apple.kernel")
+        xrefs = fk.find_adrp_add_xrefs(text_va, "com.apple.kernel")
+        calls.append((text_va, bl_target(xrefs[0] + 8) if xrefs else None))
+    if calls[0][1] is None or calls[0][1] != calls[1][1]:
+        raise LookupError(f"Could not locate IOLog, got {calls}")
+
+    # In IOLog: os_log_with_args(OS_LOG_DEFAULT, 0, text, values, caller), as
+    # adrp x0; add x0, x0, #imm; mov w1, #0; mov x2, x19; bl os_log_with_args
+    os_logs = []
+    for va in range(calls[0][1], calls[0][1] + 0x100, 4):
+        w = [fk.read_u32(va + 4 * i) for i in range(4)]
+        if (
+            (w[0] & 0x9F00001F) == 0x90000000
+            and (w[1] & 0xFFC003FF) == 0x91000000
+            and w[2] == 0x52800001
+            and w[3] == 0xAA1303E2
+            and bl_target(va + 16) is not None
+        ):
+            imm21 = (((w[0] >> 5) & 0x7FFFF) << 2) | ((w[0] >> 29) & 3)
+            page = (va & ~0xFFF) + (((imm21 ^ (1 << 20)) - (1 << 20)) << 12)
+            os_logs.append((page + ((w[1] >> 10) & 0xFFF), bl_target(va + 16)))
+    if len(os_logs) != 1:
+        raise LookupError(f"Expected 1 call of os_log_with_args in IOLog {calls[0][1]:#x}, got {len(os_logs)}")
+
+    return {
+        "before_sleep_bl": before + 4,
+        "after_sleep_bl": after + 4,
+        "k_trace_point": trace_point,
+        "k_sleep_boot_cpu": before - 0x18,
+        "k_is_quiescing": is_quiescing,
+        "k_os_log_default": os_logs[0][0],
+        "k_os_log_with_args": os_logs[0][1],
+        "k_component_fmt": calls[0][0],
+    }
+
+
+def patch_s2idle_sleep(fk: FilesetKernel, cave_dir: Path) -> None:
     """Replace hardware S2R (SOC_OFF / pmu go hib) with clean ARM64 s2idle WFI sleep.
 
     On tethered AP-only boots without SEPOS/LLB resume tokens, hardware S2R
@@ -7696,12 +7807,16 @@ def patch_s2idle_sleep(fk: FilesetKernel) -> None:
       1. Redirect `bl IOPlatformQuiesceAction` -> an exec cave in `com.apple.kernel`:
          - Releases secondary CPUs from `ml_arm_sleep`'s WFE barrier (`sleep_barrier=0; sev`).
          - Disables ARM Generic Timers (`CNTP_CTL_EL0=0`, `CNTV_CTL_EL0=0`).
+         - Masks the mailbox IRQs of AOP, whose messages must not end the sleep. The IRQ numbers in the code are
+           those of T8027 (A12X, A12Z); for A12 and A13 compare them with the device tree first.
          - Loops in `dsb sy; isb; wfi` until AIC asserts an IRQ/FIQ in `ISR_EL1`
            (Power button / Lid / SMC / Magic Keyboard wake event).
          - Re-arms `sleep_barrier=1`, clears `CPU_SLEEPING` (`0x800`), calls
            `timer_resync_deadlines()`, re-enables `CNTV_CTL_EL0=1`/`CNTP_CTL_EL0=2`,
            and branches to XNU's `Load_context` to resume `cpu_sleep` cleanly.
       2. Symmetrically NOP `bl IOPlatformActiveAction` in `AppleARMCPU::initCPU`.
+      3. Around that, in `IOCPUSleepKernel` (kernel_caves/s2idle_cave.c): wait until late interrupts are handled, and
+         sleep again if one of them ended the sleep at once. The kernel log names the interrupt that ended a sleep.
     """
     ap_id = "com.apple.driver.AppleARMPlatform"
     ap_te = fk.entries[ap_id].segments["__TEXT_EXEC"]
@@ -7887,6 +8002,46 @@ def patch_s2idle_sleep(fk: FilesetKernel) -> None:
     aic_base_slot_va = fk.allocate_data_cave(8, align=8)
     aic_slot_off = (aic_base_slot_va & 0xFFF) // 8
 
+    # Helpers that keep late interrupts from ending the sleep. A kernel that looks different sleeps without them.
+    helpers: dict[str, int] = {}
+    try:
+        sites = _find_iocpu_sleep_sites(fk)
+    except LookupError as e:
+        print(f"  WARNING: s2idle without s2idle_cave.c, late interrupts can end the sleep at once: {e}")
+    else:
+        helper_src = cave_dir / "s2idle_cave.c"
+        helper_budget, helper_bss_budget = 0x400, 0x140
+        helper_va = fk.allocate_exec_cave(helper_budget, align=16, near_va=quiesce_bl_va)
+        helper_code, helpers, helper_bss = compile_cave(
+            helper_src,
+            code_va=helper_va,
+            data_va=fk.allocate_data_cave(helper_bss_budget, align=16),
+            externals={
+                "k_aic_base": aic_base_slot_va,
+                **{k: v for k, v in sites.items() if k.startswith("k_")},
+            },
+        )
+        if len(helper_code) > helper_budget or helper_bss > helper_bss_budget:
+            raise RuntimeError(f"s2idle_cave exceeded budget: code={len(helper_code):#x}, bss={helper_bss:#x}")
+        fk.patch_bytes(
+            "pm.s2idle_helpers",
+            helper_va,
+            helper_code,
+            expected=b"\x00" * len(helper_code),
+            note=f"Compiled {helper_src.name} ({len(helper_code)} B code)",
+        )
+        for name, site, target, note in (
+            ("settle", "before_sleep_bl", "s2idle_settle", "let the drivers take late interrupts before the sleep"),
+            ("woke", "after_sleep_bl", "s2idle_woke", "log what ended the sleep, sleep again if it ended at once"),
+        ):
+            fk.patch_u32(
+                f"pm.s2idle_{name}_hook",
+                sites[site],
+                fk.encode_b(sites[site], helpers[target], link=True),
+                expected_insn=fk.encode_b(sites[site], sites["k_trace_point"], link=True),
+                note=f"IOCPUSleepKernel: {note}",
+            )
+
     cave_va = fk.allocate_exec_cave(320, align=16, near_va=quiesce_bl_va)
     sb_off = (sleep_barrier_va & 0xFFF) // 4
     insns: list[int] = []
@@ -7957,6 +8112,11 @@ def patch_s2idle_sleep(fk: FilesetKernel) -> None:
     emit(0xF27A057F)                     # tst x11, #0xc0 (IRQ | FIQ)
     loop_rel = wfi_loop_idx - len(insns)
     emit(0x54000000 | ((loop_rel & 0x7FFFF) << 5))  # b.eq wfi_loop
+
+    # Note which interrupt it was and how long the sleep lasted, before the masks change
+    if helpers:
+        emit(0xAA0B03E0)                 # mov x0, x11
+        emit(fk.encode_b(cur_pc(), helpers["s2idle_after"], link=True))
 
     # 3a. Restore CYC_OVRD_EL1 and original AIC_TARGET_CPU[260..263]
     emit(0xD51DF51A)                     # msr s3_5_c15_c5_0, x26 (restore CYC_OVRD_EL1)
@@ -14350,7 +14510,7 @@ def _apply_all_kernel_patches_inner(
     if not restore_ramdisk:
         patch_sysv_shm(fk, tbl_va, sc_map, Path(cave_src).parent)
     if os.environ.get("MACOSONIPAD_S2IDLE", "1") == "1":
-        patch_s2idle_sleep(fk)
+        patch_s2idle_sleep(fk, Path(cave_src).parent)
     if os.environ.get("MACOSONIPAD_DEBUG_EXC") == "1":
         patch_debug_exception_triage(fk)
     hotreload_meta: dict = {"enabled": False}
