@@ -11567,6 +11567,62 @@ def patch_timer_tiers(fk: FilesetKernel) -> None:
     )
 
 
+def patch_endless_socket_waits(fk: FilesetKernel) -> None:
+    """Keep a program that is killed at a bad moment from hanging the whole network.
+
+    Some loops of Apple's socket code wait with msleep(PSOCK | PCATCH) for another thread and ignore the result. While a
+    program is being killed, msleep() returns at once and never lets go of the socket's lock: the loop spins forever,
+    the other thread waits for that lock, and behind it the input thread of Wi-Fi and every new UDP socket. Without
+    PCATCH, as in Apple's newest loop of this kind, it sleeps until the other thread is done.
+    """
+    kernel = "com.apple.kernel"
+    seg = fk.entries[kernel].segments["__TEXT"]
+    wait, uninterruptible = 0x52802301, 0x52800301  # mov w1, #(PSOCK | PCATCH); mov w1, #PSOCK
+    hits = {}
+    for text, count in (
+        (b"inp_sndinprog_cnt", 2),
+        (b"inp_enter_bind_in_progress", 1),
+        (b"so_acquire_accept_list", 2),
+        (b"kcb_require_clearing", 8),
+        (b"kcb_usecount", 4),
+        (b"kctl_tbl_growing", 1),
+    ):
+        pos = fk.buf.find(b"\x00" + text + b"\x00", seg.fileoff, seg.fileoff + seg.filesize)
+        refs = fk.find_adrp_add_xrefs(fk.off_to_va(pos + 1), kernel) if pos != -1 else []
+        found = set()
+        for ref in refs:
+            va = next((v for v in range(ref, ref + 0x80, 4) if fk.read_u32(v) in (wait, uninterruptible)), None)
+            if va and fk.read_u32(va) == uninterruptible:
+                continue
+            call = next((v for v in range(va, va + 0x20, 4) if fk.read_u32(v) >> 26 == 0x25), None) if va else None
+            if call is None or not _loops_back(fk, call + 4, va):
+                raise LookupError(f"Unknown code around the wait {text.decode()} at {ref:#x}")
+            found.add(va)
+            hits[va] = text.decode()
+        if len(found) != count:
+            raise LookupError(f"Expected {count} waits {text.decode()}, found {len(found)}")
+    for va, text in sorted(hits.items()):
+        fk.patch_u32(
+            f"bsd.endless_wait_{text}", va, uninterruptible, expected_insn=wait, note="msleep() without PCATCH"
+        )
+
+
+def _loops_back(fk: FilesetKernel, va: int, top: int) -> bool:
+    """True if the code at `va` ignores x0 and a conditional branch near it goes back to `top` or before it."""
+    for pc in range(va, va + 0x20, 4):
+        w = fk.read_u32(pc)
+        if w & 0x7E000000 == 0x34000000 or w & 0xFF000010 == 0x54000000:  # cbz, cbnz, b.cond
+            disp = (w >> 5) & 0x7FFFF
+            disp -= (disp & 0x40000) << 1
+        elif w & 0x7E000000 == 0x36000000:  # tbz, tbnz
+            disp = (w >> 5) & 0x3FFF
+            disp -= (disp & 0x2000) << 1
+        else:
+            continue
+        return w & 0x1F != 0 and pc + 4 * disp <= top
+    return False
+
+
 def patch_dext_virtual_devices(fk: FilesetKernel) -> None:
     """Let drivers of other developers run without hardware, as on macOS.
 
@@ -14818,6 +14874,7 @@ def _apply_all_kernel_patches_inner(
         (patch_exec_argument_size,),
         (patch_timer_tiers,),
         (patch_dext_virtual_devices,),
+        (patch_endless_socket_waits,),
     ):
         # None of them is needed to boot, so a kernel with different code is left as it is
         try:
