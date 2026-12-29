@@ -507,6 +507,7 @@ static __attribute__((noinline)) int lrcpc2_step_atomic(char *st, uint32_t cw) {
         else if (aligned && size == 2u) rc = copyout_atomic32((uint32_t)v, addr);
         else                            rc = copyout(&v, addr, nbytes);
         if (rc != 0) return 0;
+        __asm__ volatile("dmb ish\n" ::: "memory"); /* a later LDAR must not overtake a store-release */
         return 1;
     }
     uint64_t v = 0ULL;
@@ -597,6 +598,7 @@ static __attribute__((noinline, minsize)) int lrcpc2_step_bridge(char *st, uint3
             uint64_t v = (rt < 31u) ? xregs[rt] : 0ULL;
             __asm__ volatile("dmb ish\n" ::: "memory");
             int rc = is64 ? copyout_atomic64(v, addr) : copyout_atomic32((uint32_t)v, addr);
+            __asm__ volatile("dmb ish\n" ::: "memory"); /* a later LDAR must not overtake a store-release */
             return rc == 0;
         }
         uint64_t v = 0ULL;

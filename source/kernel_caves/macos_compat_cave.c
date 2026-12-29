@@ -1504,6 +1504,7 @@ int emulate_armv84_el0(void *state_ptr, uint32_t ec) {
                 if (copyout(&v, addr, nbytes) != 0) {
                     if (stlur_jit_write(addr, v, nbytes) != 0) return 0;
                 }
+                __asm__ volatile("dmb ish\n" ::: "memory"); /* a later LDAR must not overtake it */
             } else {
                 /* LDAPUR{B,H, , ,SB,SH,SW} */
                 uint64_t v = 0;
