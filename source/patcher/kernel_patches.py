@@ -1138,6 +1138,49 @@ def patch_ppl_pmap_cs_allow_untrusted(fk: FilesetKernel) -> None:
     )
 
 
+def patch_ppl_second_program_file(fk: FilesetKernel) -> None:
+    """Let a process load a second program file like a library (Tailscale does this with its own network extension).
+
+    iPadOS PPL accepts one file with CS_EXECSEG_MAIN_BINARY per process, macOS has no such rule: the mapping of a second
+    one is refused, so it loses its execute right and the process dies at the first call ("CODESIGNING / Invalid Page").
+    pmap_cs_associate_internal_options ends that way at `cmp main, new; b.ne refuse; b associate`. Send the refused case
+    to the check for libraries instead, which every other file outside the main program goes through.
+    """
+    ppl = fk.entries["com.apple.kernel"].segments["__PPLTEXT"]
+
+    def target(va: int, w: int) -> int:
+        disp = (w >> 5) & 0x7FFFF
+        return va + 4 * (disp - (1 << 19) if disp & (1 << 18) else disp)
+
+    hits: list[tuple[int, int, int]] = []  # (b.ne, the word there, start of the check for libraries)
+    for va in range(ppl.vmaddr, ppl.vmaddr + ppl.filesize - 12, 4):
+        # cmp x8, x19 (signature of the main program, signature of the new mapping); b.ne refuse; b associate
+        w0, w1, w2 = struct.unpack("<3I", fk.read_bytes(va, 12))
+        if w0 != 0xEB13011F or (w1 & 0xFF00001F) != 0x54000001 or (w2 & 0xFC000000) != 0x14000000:
+            continue
+        refuse = target(va + 4, w1)
+        # the check for libraries: ldr x0, [x20, #main region]; bl signature_of_region; cbz x0, refuse
+        for lib in range(va - 0x200, va, 4):
+            w = fk.read_u32(lib + 8)
+            if (
+                (fk.read_u32(lib) & 0xFFC003FF) == 0xF9400280
+                and (fk.read_u32(lib + 4) & 0xFC000000) == 0x94000000
+                and (w & 0xFF00001F) == 0xB4000000
+                and target(lib + 8, w) == refuse
+            ):
+                hits.append((va + 4, w1, lib))
+    if len(hits) != 1:
+        raise LookupError(f"Expected 1 place that refuses a second program file, got {len(hits)}")
+    va, w1, lib = hits[0]
+    fk.patch_u32(
+        "ppl.pmap_cs_second_program_as_library",
+        va,
+        0x54000001 | ((((lib - va) >> 2) & 0x7FFFF) << 5),
+        expected_insn=w1,
+        note=f"Check a second program file like a library -> {lib:#x} (Tailscale)",
+    )
+
+
 def patch_amfi_launch_constraints(fk: FilesetKernel) -> None:
     """Allow macOS daemons/shims through AMFI mpo_proc_check_launch_constraints."""
     amfi = "com.apple.driver.AppleMobileFileIntegrity"
@@ -14500,6 +14543,7 @@ def _apply_all_kernel_patches_inner(
         (patch_main_stack_size,),
         (patch_persona_adoption,),
         (patch_iogpu_background_priority,),
+        (patch_ppl_second_program_file,),
         (patch_named_semaphores_any_team, sc_map),
     ):
         # None of them is needed to boot, so a kernel with different code is left as it is
