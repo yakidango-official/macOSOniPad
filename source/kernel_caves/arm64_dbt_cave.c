@@ -18,6 +18,9 @@
  *   - Non-blocking atomic try-lock (g_dbt_busy): sibling threads never block while another thread
  *     calls task_suspend_internal -> guaranteed deadlock-free.
  *   - Skips MAP_JIT pages (APRR JIT-write test) and EL0-writable pages (AT S1E0W).
+ *   - Changes only words that are certainly instructions: the one that trapped and those the CPU can get to from
+ *     there (dbt_find_code). Code pages also hold constants, strings and tables, and any word of them can look like
+ *     one of these instructions, e.g. 0x9908b0df in every Mersenne Twister, which looks like STLUR.
  *   - Uses XNU COW (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) -> copyout -> R-X while sibling
  *     threads are held via task_suspend_internal / task_resume_internal: pure W^X (never RWX),
  *     file cache & other processes untouched.
@@ -210,12 +213,72 @@ static uint32_t emit_fhm_body(uint32_t *out, uint32_t w, uint32_t t1, uint32_t t
     return n;
 }
 
+struct dbt_slab {
+    uint64_t  owner;                      /* dbt_owner_id() */
+    uint64_t  base;
+    uint64_t  magic;
+    uint32_t  used;
+    uint32_t  size;
+};
+
+static inline int dbt_is_code(const uint32_t *code, uint32_t i) { return (int)((code[i >> 5] >> (i & 31u)) & 1u); }
+
+static int dbt_is_own_stub(const struct dbt_slab *slabs, uint64_t owner, uint64_t va) {
+    for (uint32_t i = 0u; i < DBT_SLAB_MAX; i++) {
+        if (slabs[i].base != 0ULL && slabs[i].owner == owner && va - slabs[i].base < (uint64_t)slabs[i].size) return 1;
+    }
+    return 0;
+}
+
+/* Marks in code[] (one bit per word) what the CPU can get to on this page after the instruction at `start`, which
+ * just trapped. Everything else on the page may be data and is left alone. If it is code after all, it traps by
+ * itself and the page is translated once more from there. For the same reason the word behind a call does not count:
+ * the callee may never return, and compilers put anything behind such a call.
+ * todo[] needs room for one entry per word. */
+static void dbt_find_code(const uint32_t *orig, uint32_t n_insns, uint64_t page_va, uint32_t start,
+                          const struct dbt_slab *slabs, uint64_t owner, uint32_t *code, uint16_t *todo) {
+    for (uint32_t i = 0u; i < (n_insns + 31u) / 32u; i++) code[i] = 0u;
+    uint32_t n = 0u;
+    todo[n++] = (uint16_t)start;
+    while (n != 0u) {
+        uint32_t i = todo[--n];
+        while (i < n_insns && !dbt_is_code(code, i)) {
+            uint32_t w = orig[i];
+            int32_t dist = 0;   /* target of a branch, in instructions from here */
+            int go_on = 1;      /* the next word can be reached from this one */
+            /* Not in any extension of this CPU (reserved, SME, SVE): never executed, so not known to be code */
+            if (((w >> 25) & 0xFu) < 4u) break;
+            code[i >> 5] |= 1u << (i & 31u);
+            if ((w & 0x7C000000u) == 0x14000000u) {                 /* B, BL */
+                dist = (int32_t)(w << 6) >> 6;
+                /* A branch to one of our stubs stands for an instruction that is already translated */
+                go_on = !(w >> 31) && i + (uint32_t)dist >= n_insns &&
+                        dbt_is_own_stub(slabs, owner, page_va + ((uint64_t)i + (uint64_t)(int64_t)dist) * 4ULL);
+            } else if ((w & 0xFF000000u) == 0x54000000u ||          /* B.cond, BC.cond */
+                       (w & 0x7E000000u) == 0x34000000u) {          /* CBZ, CBNZ */
+                dist = (int32_t)(w << 8) >> 13;
+            } else if ((w & 0x7E000000u) == 0x36000000u) {          /* TBZ, TBNZ */
+                dist = (int32_t)(w << 13) >> 18;
+            } else if ((w & 0xFE000000u) == 0xD6000000u ||          /* BR, BLR, RET and their signed forms */
+                       ((w & 0xFF000000u) == 0xD4000000u &&         /* BRK, HLT ..., not SVC */
+                        (w & 0xFFE0001Fu) != 0xD4000001u)) {
+                go_on = 0;
+            }
+            uint32_t target = i + (uint32_t)dist;
+            if (dist != 0 && target < n_insns && !dbt_is_code(code, target) && n < n_insns)
+                todo[n++] = (uint16_t)target;
+            if (!go_on) break;
+            i++;
+        }
+    }
+}
+
 /* Pure page-level translator (shared between kernel cave & host MAP_JIT test harness).
- * Translates all ARMv8.4+ instructions in orig[0..n_insns-1] at page_va into stub_buf[]
+ * Translates the ARMv8.4+ instructions in orig[0..n_insns-1] at page_va that are marked in code[] into stub_buf[]
  * mapped at slab_va, writing patched branch instructions into patched[0..n_insns-1].
  * Returns number of stub instructions emitted (<= stub_cap). */
 uint32_t dbt_translate_page_buf(
-    const uint32_t *orig, uint32_t *patched, uint32_t n_insns,
+    const uint32_t *orig, uint32_t *patched, uint32_t n_insns, const uint32_t *code,
     uint64_t page_va, uint32_t *stub_buf, uint64_t slab_va, uint32_t stub_cap,
     uint32_t *n_translated_out) {
     for (uint32_t i = 0u; i < n_insns; i++) patched[i] = orig[i];
@@ -226,6 +289,7 @@ uint32_t dbt_translate_page_buf(
     while (i < n_insns) {
         uint32_t w = orig[i];
         uint64_t pc = page_va + (uint64_t)i * 4ULL;
+        if (!dbt_is_code(code, i)) { i++; continue; }
 
         /* 1. FEAT_LRCPC2: LDAPUR* -> LDUR*; DMB ISHLD; B pc+4
          *                 STLUR*  -> DMB ISH; STUR*; DMB ISH; B pc+4 */
@@ -254,7 +318,7 @@ uint32_t dbt_translate_page_buf(
         if (is_dot(w)) {
             uint32_t run = 0u, mask = 0u;
             int any_elem = 0;
-            while (i + run < n_insns && run < 16u && is_dot(orig[i + run])) {
+            while (i + run < n_insns && run < 16u && is_dot(orig[i + run]) && dbt_is_code(code, i + run)) {
                 uint32_t cw = orig[i + run];
                 int ce = is_dot_elem(cw);
                 uint32_t nmask = mask | dot_used_mask(cw);
@@ -393,14 +457,6 @@ uint32_t dbt_translate_page_buf(
 
 #ifndef HOST_DBT_TEST
 
-struct dbt_slab {
-    uint64_t  owner;                      /* dbt_owner_id() */
-    uint64_t  base;
-    uint64_t  magic;
-    uint32_t  used;
-    uint32_t  size;
-};
-
 struct dbt_page_ent {
     uint64_t  owner;                      /* dbt_owner_id() */
     uint64_t  page_va;
@@ -412,6 +468,8 @@ struct dbt_state {
     uint32_t            orig_buf[DBT_PAGE_INSNS];
     uint32_t            patched_buf[DBT_PAGE_INSNS];
     uint32_t            stub_buf[DBT_STUB_BUF_INSNS];
+    uint32_t            code[DBT_PAGE_INSNS / 32u];
+    uint16_t            todo[DBT_PAGE_INSNS];
     struct dbt_slab     slabs[DBT_SLAB_MAX];
     struct dbt_page_ent pages[DBT_PAGE_CACHE_SZ];
     uint64_t            gen;
@@ -507,10 +565,11 @@ static inline int dbt_in_branch_range(uint64_t page_va, uint64_t slab_base, uint
     return i64_abs(d1) < DBT_MAX_BRANCH && i64_abs(d2) < DBT_MAX_BRANCH;
 }
 
-static uint32_t dbt_estimate_bytes(const uint32_t *orig, uint32_t n_insns) {
+static uint32_t dbt_estimate_bytes(const uint32_t *orig, uint32_t n_insns, const uint32_t *code) {
     uint32_t insns = 0u;
     for (uint32_t i = 0u; i < n_insns; i++) {
         uint32_t w = orig[i];
+        if (!dbt_is_code(code, i)) continue;
         if (is_lrcpc2(w)) insns += 4u;
         else if (is_dot(w)) insns += 16u;
         else if (is_eor3(w) || is_bcax(w)) insns += 7u;
@@ -653,7 +712,7 @@ int arm64_dbt_try_translate(uint64_t pc, uint32_t w) {
                 rc = 1; /* Another thread already patched it! Re-execute pc. */
                 goto out;
             }
-            /* Page replaced -> allow re-translation */
+            /* Code that could not be reached from the earlier traps, or page replaced -> translate from here */
         }
     } else {
         pe->owner = owner;
@@ -676,8 +735,10 @@ int arm64_dbt_try_translate(uint64_t pc, uint32_t w) {
         goto out;
     }
 
+    dbt_find_code(s->orig_buf, DBT_PAGE_INSNS, page_va, pc_idx, s->slabs, owner, s->code, s->todo);
+
     /* Estimate conservative stub footprint for this page before requesting a slab */
-    uint32_t est_bytes = dbt_estimate_bytes(s->orig_buf, DBT_PAGE_INSNS);
+    uint32_t est_bytes = dbt_estimate_bytes(s->orig_buf, DBT_PAGE_INSNS, s->code);
     struct dbt_slab *sl = dbt_get_slab(s, map, owner, page_va, est_bytes);
     if (!sl && est_bytes > 4096u) {
         sl = dbt_get_slab(s, map, owner, page_va, 4096u);
@@ -692,7 +753,7 @@ int arm64_dbt_try_translate(uint64_t pc, uint32_t w) {
 
     uint32_t n_tr = 0u;
     uint32_t stub_insns = dbt_translate_page_buf(
-        s->orig_buf, s->patched_buf, DBT_PAGE_INSNS,
+        s->orig_buf, s->patched_buf, DBT_PAGE_INSNS, s->code,
         page_va, s->stub_buf, stub_va, avail_insns, &n_tr);
     if (stub_insns == 0u || s->patched_buf[pc_idx] == w) {
         pe->state = 5u;
