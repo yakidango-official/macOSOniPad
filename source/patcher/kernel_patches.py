@@ -11374,6 +11374,31 @@ def patch_m68_buttons_consumer(fk: FilesetKernel) -> None:
     )
 
 
+def patch_fsevent_unmount_no_wait(fk: FilesetKernel) -> None:
+    """Unmount a volume at once, as the macOS kernel does.
+
+    Before every unmount the iPadOS kernel tells the listeners of /dev/fsevents to let go of the volume and waits until
+    all of them have answered, up to 10 s (fsevent_unmount). The fseventsd of macOS listens to everything, but has no
+    answer to this event, so every eject took 10 s.
+    """
+    kernel = "com.apple.kernel"
+    waits = fk.find_adrp_add_xrefs(fk.find_cstring(b"fsevent_unmount_pending\x00", kernel), kernel)
+    if not waits:
+        raise LookupError("fsevent_unmount does not wait for an answer")
+    start = min(waits)
+    while fk.read_u32(start) != 0xD503237F:  # pacibsp
+        start -= 4
+        if min(waits) - start > 0x800:
+            raise LookupError("Could not find the start of fsevent_unmount")
+    fk.patch_u32(
+        "xnu.fsevent_unmount_no_wait",
+        start,
+        0xD65F03C0,  # ret
+        expected_insn=0xD503237F,
+        note="Do not ask fseventsd before an unmount, it never answers",
+    )
+
+
 def patch_named_semaphores_any_team(fk: FilesetKernel, sc_map: dict[int, int]) -> None:
     """Let programs of different developers use the same named semaphore, as on macOS.
 
@@ -14616,6 +14641,7 @@ def _apply_all_kernel_patches_inner(
         (patch_iogpu_background_priority,),
         (patch_ppl_second_program_file,),
         (patch_ppl_fork_split_program,),
+        (patch_fsevent_unmount_no_wait,),
         (patch_named_semaphores_any_team, sc_map),
     ):
         # None of them is needed to boot, so a kernel with different code is left as it is
