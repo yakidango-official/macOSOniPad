@@ -312,8 +312,13 @@ static __attribute__((noinline, minsize)) uint64_t axflag_step_nan_pf(char *st, 
  * q0..q4 on stack strictly around pure-register NEON bursts (never across
  * copyin() or return) so EL1 preemption/page-faults can never observe or
  * clobber scratch vector state.
+ * The kernel runs with its own FPCR. The program's rounding mode, flush-to-zero and default NaN (+0x344 of its saved
+ * state) apply in the window, and what the instructions report in FPSR goes into its saved FPSR (+0x340).
+ * qsave: q0..q6, [14] = FPCR of the kernel, [15] = saved state of the program.
  */
-static __attribute__((noinline)) void neon_enter(uint64_t *saved_daif, uint64_t qsave[14]) {
+#define FPSR_FLAGS 0x9Fu /* IOC, DZC, OFC, UFC, IXC, IDC */
+
+static __attribute__((noinline)) void neon_enter(uint64_t *saved_daif, uint64_t qsave[16]) {
     uint64_t d;
     __asm__ volatile(
         ".arch_extension fp\n"
@@ -329,9 +334,23 @@ static __attribute__((noinline)) void neon_enter(uint64_t *saved_daif, uint64_t 
         : "memory"
     );
     *saved_daif = d;
+    const uint32_t *fp = (const uint32_t *)(qsave[15] + 0x340ULL);
+    uint64_t fpsr, fpcr;
+    __asm__ volatile(".arch_extension fp\nmrs %0, fpsr\nmrs %1, fpcr\n" : "=r"(fpsr), "=r"(fpcr));
+    qsave[14] = fpcr;
+    if (((uint32_t)fpsr & ~fp[0] & FPSR_FLAGS) != 0u) /* left by another thread */
+        __asm__ volatile(".arch_extension fp\nmsr fpsr, xzr\n");
+    if ((uint32_t)fpcr != fp[1])
+        __asm__ volatile(".arch_extension fp\nmsr fpcr, %0\n" :: "r"((uint64_t)fp[1]));
 }
 
-static __attribute__((noinline)) void neon_exit(uint64_t saved_daif, const uint64_t qsave[14]) {
+static __attribute__((noinline)) void neon_exit(uint64_t saved_daif, const uint64_t qsave[16]) {
+    uint32_t *fp = (uint32_t *)(qsave[15] + 0x340ULL);
+    uint64_t fpsr;
+    __asm__ volatile(".arch_extension fp\nmrs %0, fpsr\n" : "=r"(fpsr));
+    fp[0] |= (uint32_t)fpsr & FPSR_FLAGS;
+    if ((uint32_t)qsave[14] != fp[1])
+        __asm__ volatile(".arch_extension fp\nmsr fpcr, %0\n" :: "r"(qsave[14]));
     __asm__ volatile(
         ".arch_extension fp\n"
         ".arch_extension simd\n"
@@ -346,7 +365,7 @@ static __attribute__((noinline)) void neon_exit(uint64_t saved_daif, const uint6
     );
 }
 
-static inline void neon_ensure(int *active, uint32_t *burst, uint64_t *saved_daif, uint64_t qsave[14]) {
+static inline void neon_ensure(int *active, uint32_t *burst, uint64_t *saved_daif, uint64_t qsave[16]) {
     if (!*active) {
         neon_enter(saved_daif, qsave);
         *active = 1;
@@ -354,7 +373,7 @@ static inline void neon_ensure(int *active, uint32_t *burst, uint64_t *saved_dai
     }
 }
 
-static inline void neon_drop(int *active, uint64_t saved_daif, const uint64_t qsave[14]) {
+static inline void neon_drop(int *active, uint64_t saved_daif, const uint64_t qsave[16]) {
     if (*active) {
         neon_exit(saved_daif, qsave);
         *active = 0;
@@ -978,7 +997,8 @@ static __attribute__((noinline)) int emulate_dotprod_loop(char *st, uint64_t pc,
         }
         uint64_t buf_end = buf_base + (uint64_t)fetched * 4u;
         char *vbase = st + 0x140u;
-        uint64_t qsave[14] __attribute__((aligned(16)));
+        uint64_t qsave[16] __attribute__((aligned(16)));
+        qsave[15] = (uint64_t)st;
         uint64_t saved_daif = 0ULL;
         int neon_active = 0;
         uint32_t neon_burst = 0u;
