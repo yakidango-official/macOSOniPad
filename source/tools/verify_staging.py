@@ -371,6 +371,30 @@ def verify_media_dspg_transforms() -> None:
         assert token in spk_out, f"Missing expected speaker DSPG token: {token!r}"
     assert "inTelemetry" not in spk_out, "Dangling inTelemetry reference in generated speaker DSPG"
 
+    # A12X graphs (J317/J320): the telemetry goes to a protection box for the woofers only, a join box feeds
+    # the output, there is no loudness normalizer, and the file does not end in a newline
+    a12x_fixture = spk_fixture
+    for old, new in (
+        (
+            "( AUSpeakerProtectionV3 1 ) inputTelemetryFormatFixedChannelCount16",
+            "( AUSpeakerProtectionV3_LF 1 ) inputTelemetryFormatFixedChannelCount8",
+        ),
+        ("wire ( AUSpeakerProtectionV3 0 ) ( out 0 )", "wire ( PreOutJoinBox 0 ) ( out 0 )"),
+        ("wireGraphProperty byvl (AULoudnessNormalizer 21 0 0)\n", "wireGraphParam veqg (AUVariableEQV2 5 0 0)"),
+    ):
+        assert old in a12x_fixture
+        a12x_fixture = a12x_fixture.replace(old, new)
+    a12x_out = _generate_speaker_dspg(a12x_fixture)
+    for token in (
+        "\nwire ( telemetry 0 ) ( AUSpeakerProtectionV3_LF 1 ) inputTelemetryFormatFixedChannelCount8Interleaved\n",
+        "\nwire ( PreOutJoinBox 0 ) ( Ramp 0 ) outputFormatFixedChannelCount8\n",
+        "\nwire ( Ramp 0 ) ( out 0 ) outputFormatFixedChannelCount8\n",
+        "\nwireGraphParam veqg (AUVariableEQV2 5 0 0)\n",
+        "\nwireGraphParam mvol (Gain 0 0 0)\n",
+    ):
+        assert token in a12x_out, f"Missing expected A12X speaker DSPG token: {token!r}"
+    assert "inTelemetry" not in a12x_out, "Dangling inTelemetry reference in generated A12X speaker DSPG"
+
     mic_fixture = (
         "box AUChannelSelector (aufx clsl appl) 1 1\n"
         "box AUAGCV2 (aufx agc2 appl) 1 1\n"
@@ -390,7 +414,10 @@ def verify_media_dspg_transforms() -> None:
     assert "AUAGCV2" not in mic_out, "AUAGCV2 must be removed from mic DSPG"
     assert "box dead0 dead 1 0" in mic_out and "box Gain dbgn 1 1" in mic_out
     assert "wireGraphParam mvol (Gain 0 0 0)" in mic_out
-    print("  [OK] patch_media_configs.py speaker (balance/ramp/telemetry) & mic DSPG transforms verified")
+    # On A12X the box after the dropped AUAGCV2 is AUMeisterStueck
+    a12x_mic = _generate_mic_dspg(mic_fixture.replace("AUToneMeister", "AUMeisterStueck"))
+    assert "wire (AUVariableEQV2 0) (AUMeisterStueck 0) outputFormatFixedChannelCount1\n" in a12x_mic
+    print("  [OK] patch_media_configs.py speaker (balance/ramp/telemetry) & mic DSPG transforms verified (A12Z, A12X)")
 
 
 def verify_devicetree_parity() -> None:

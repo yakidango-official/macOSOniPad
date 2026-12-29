@@ -448,6 +448,14 @@ cmd_setup() {
             info "Installing missing Homebrew packages: ${need_brew[*]}"
             NONINTERACTIVE=1 HOMEBREW_NO_ENV_HINTS=1 brew install "${need_brew[@]}" </dev/null
         fi
+        case "$BOARD" in j317*|j318*|j320*|j321*)
+            # A12X: fetch-firmware.sh reads the board files with `ipsw extract --ranged` (v3.1.750 or newer)
+            if [[ "$("$IPSW" extract --help 2>&1 || true)" != *"--ranged"* ]]; then
+                info "Updating ipsw: $BOARD needs v3.1.750 or newer..."
+                NONINTERACTIVE=1 HOMEBREW_NO_ENV_HINTS=1 brew upgrade blacktop/tap/ipsw </dev/null || \
+                    warn "Could not update ipsw. Please run: brew upgrade blacktop/tap/ipsw"
+            fi
+        esac
     else
         info "Warning: Homebrew not found — assuming ipsw/irecovery/iproxy/libusb/cmake/ninja are already on PATH."
     fi
@@ -1386,9 +1394,12 @@ overlay_multitouch_if_needed() {
     [ -s "${APTICKET:-}" ] || return 0
     [ "$APTICKET" -nt "$ref_tar" ] || return 0
 
-    local mt_im4p="" mt_tag=""
+    # The touch firmware comes with the board's own iPadOS release (A12X: not the one of the kernelcache)
+    local mt_im4p="" mt_tag="" board_fw=""
+    board_fw="$(PYTHONPATH="$REPO" "$PYTHON" -m patcher.boards "$BOARD" "$SCRATCH_DIR" \
+        | "$PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["manifest_dir"])')"
     for mt_tag in "${BOARD:-j417}" "${IBOOT_TAG:-j417}"; do
-        mt_im4p="$(find "$SCRATCH_DIR/fw/ipad_${IPAD_BUILD}" \
+        mt_im4p="$(find "$board_fw" \
             -iname "${mt_tag}_Multitouch.im4p" ! -name '._*' -size +100k 2>/dev/null | head -n 1 || true)"
         [ -n "$mt_im4p" ] && break
     done

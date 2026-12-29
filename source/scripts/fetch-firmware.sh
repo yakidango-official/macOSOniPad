@@ -68,6 +68,16 @@ for k, v in [
 PY
 )"
 
+if [ -n "$PAIRED_FAM" ]; then
+    # Single files out of the remote iPadOS file system need `ipsw extract --ranged` (v3.1.750, November 2026)
+    IPSW_HELP="$("$IPSW" extract --help 2>&1 || true)"
+    if [[ "$IPSW_HELP" != *"--ranged"* ]]; then
+        echo "Error: $IPSW is too old for ${BOARD_ID}: it lacks 'extract --ranged' (needs v3.1.750 or newer)." >&2
+        echo "       Update it with: brew upgrade blacktop/tap/ipsw" >&2
+        exit 1
+    fi
+fi
+
 mkdir -p "$FW/$FW_SUBDIR" "$FW/mac_${MB}" "$FW/dec/$DEC_SUBDIR" "$FW/dec/mac_${MB}"
 
 IPAD_PAT="^(BuildManifest\\.plist|Restore\\.plist|kernelcache\\.release\\.[^/]+|Firmware/dfu/iB(SS|EC)\\.[^/]+\\.RELEASE\\.im4p|Firmware/all_flash/DeviceTree\\.[^/]+\\.im4p|Firmware/agx/[^/]+\\.im4p|Firmware/SmartIO[^/]+\\.im4p|Firmware/AOP/[^/]+\\.im4p|Firmware/isp_bni/[^/]+\\.im4p|Firmware/ave/[^/]+\\.im4p|Firmware/ane/[^/]+\\.im4p|Firmware/[^/]*Multitouch[^/]*\\.im4p|Firmware/.*\\.trustcache)\$"
@@ -151,6 +161,28 @@ if [ -n "$PAIRED_FAM" ]; then
         [ -s "$FW/dec/$PAIRED_DEC_SUBDIR/$(basename "$kc").decompressed" ] || \
             "$IPSW" kernel dec "$kc" -o "$FW/dec/$PAIRED_DEC_SUBDIR"
     done
+
+    # Wi-Fi and Bluetooth firmware, audio tuning and camera setup of this board. The file system of the
+    # paired release holds them for its own boards only, so read them out of this family's IPSW
+    # (~50 MB of ranges, not the whole image). They land next to Firmware/ in $IPAD_DIR, where
+    # stage-rootfs.sh picks them up.
+    BOARD_FILES_OK="$IPAD_DIR/.board-files-${BOARD_ID}"
+    if [ ! -e "$BOARD_FILES_OK" ]; then
+        BD="J${BOARD_ID#j}"  # j320x -> J320x, as the directories are called on iPadOS
+        echo "[*] Reading ${BD} files from the iPadOS ${FAM_VER} (${FAM_BUILD}) file system remotely..."
+        BOARD_PAT="System/Library/DriverExtensions/com\\.apple\\.DriverKit-AppleBCMWLAN\\.dext/(Firmware|PlatformConfig)"
+        BOARD_PAT+="|usr/share/firmware/bluetooth"
+        BOARD_PAT+="|(System/)?Library/Audio/Tunings/(IRs/)?${BD}"
+        BOARD_PAT+="|System/Library/PrivateFrameworks/CMCapture\\.framework/${BD}"
+        BOARD_PAT+="|System/Library/Isp/afpp/${BOARD_ID}"
+        "$IPSW" extract --remote --files --ranged -o "$FW/$FW_SUBDIR" --pattern "^/(${BOARD_PAT})/" "$FAM_URL"
+        for f in System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/Firmware \
+            usr/share/firmware/bluetooth "Library/Audio/Tunings/$BD/VAD" \
+            "System/Library/PrivateFrameworks/CMCapture.framework/$BD"; do
+            [ -d "$IPAD_DIR/$f" ] || { echo "Error: $f is missing in $IPAD_DIR" >&2; exit 1; }
+        done
+        touch "$BOARD_FILES_OK"
+    fi
 fi
 
 # Auto-fetch proven 22G100 (iPadOS 18.6.2, iBoot-11881.140.96) iBSS/iBEC (~3 MB partial download)
