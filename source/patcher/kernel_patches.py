@@ -11567,6 +11567,40 @@ def patch_timer_tiers(fk: FilesetKernel) -> None:
     )
 
 
+def patch_dext_virtual_devices(fk: FilesetKernel) -> None:
+    """Let drivers of other developers run without hardware, as on macOS.
+
+    IOService::startCandidate() of iPadOS ends every third-party DriverKit driver that belongs to IOResources or
+    IOUserResources: virtual keyboards and mice, virtual sound and network devices.
+    """
+    kernel = "com.apple.kernel"
+    refusal_va = fk.find_cstring(b"Third party driver may only match real hardware\x00", kernel)
+    refs = fk.find_adrp_add_xrefs(refusal_va, kernel)
+    if len(refs) != 1:
+        raise LookupError(f"Expected 1 refusal of virtual drivers, found {len(refs)}")
+
+    def target(va: int) -> int | None:
+        w = fk.read_u32(va)
+        if w & 0xFF00001F != 0x54000000:  # b.eq
+            return None
+        disp = (w >> 5) & 0x7FFFF
+        return va + 4 * (disp - (1 << 19) if disp & (1 << 18) else disp)
+
+    hits = [
+        (va, t) for va in range(refs[0] - 0x200, refs[0], 4) if (t := target(va)) and refs[0] - 0x40 <= t <= refs[0]
+    ]
+    if len(hits) != 2 or hits[0][1] != hits[1][1]:
+        raise LookupError(f"Expected 2 branches to the refusal of virtual drivers, found {len(hits)}")
+    for name, (va, _) in zip(("resources", "user_resources"), hits):
+        fk.patch_u32(
+            f"iokit.dext_virtual_{name}",
+            va,
+            NOP,
+            expected_insn=fk.read_u32(va),
+            note="Third-party drivers may match IOResources and IOUserResources",
+        )
+
+
 def patch_main_stack_size(fk: FilesetKernel) -> None:
     """Give main threads the stack of a Mac: 8 MB, up to 64 MB (iPadOS: 1 MB).
 
@@ -14783,6 +14817,7 @@ def _apply_all_kernel_patches_inner(
         (patch_lifs_xattr_flag,),
         (patch_exec_argument_size,),
         (patch_timer_tiers,),
+        (patch_dext_virtual_devices,),
     ):
         # None of them is needed to boot, so a kernel with different code is left as it is
         try:
