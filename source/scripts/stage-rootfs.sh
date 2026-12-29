@@ -2351,6 +2351,14 @@ if ! grep -q '"com.apple.iconservices.store"' "$TARGET/System/Library/Sandbox/Pr
     echo "Verification failed: nsattributedstringagent.sb missing com.apple.iconservices sandbox rule." >&2
     exit 1
 fi
+# 6,400+ stock bundles share one hard-linked CodeResources. If a codesign call above wrote through it,
+# every one of them fails Apple's signature check, so test a bundle that nothing here touches.
+_stock="$TARGET/System/Library/PrivateFrameworks/AppleAccountUI.framework/PlugIns/AAUIFollowUpExtension_macOS.appex"
+if ! codesign -v --no-strict "$_stock" 2>/dev/null; then
+    echo "Verification failed: the CodeResources file shared by the stock bundles was overwritten" \
+        "(unlink _CodeSignature before codesign)." >&2
+    exit 1
+fi
 if [ -f "$TARGET/System/Library/Video/Plug-Ins/AppleVideoDecoder.bundle/Contents/MacOS/AppleVideoDecoder" ] && \
    ! has_export "$TARGET/System/Library/Video/Plug-Ins/AppleVideoDecoder.bundle/Contents/MacOS/AppleVideoDecoder" _AppleAVDWrapperHEVCDecoderCreateInstance; then
     echo "Verification failed: AppleVideoDecoder.bundle missing exported _AppleAVDWrapperHEVCDecoderCreateInstance." >&2
