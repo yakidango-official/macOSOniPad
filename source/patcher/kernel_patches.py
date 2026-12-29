@@ -3558,6 +3558,10 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
             "vnode_ref_ext": syms["_vnode_ref_ext"],
             "vnode_lookup": syms["_vnode_lookup"],
             "vnode_put": syms["_vnode_put"],
+            "vnode_isreg": syms["_vnode_isreg"],
+            "vnode_mount": syms["_vnode_mount"],
+            "vfs_flags": syms["_vfs_flags"],
+            "vfs_context_current": syms["_vfs_context_current"],
             "vn_rdwr_64": syms["_vn_rdwr_64"],
             "kauth_cred_get": syms["_kauth_cred_get"],
             "fp_getfvp": syms["_fp_getfvp"],
@@ -3610,6 +3614,7 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
             "k_sysctl_hw_children": syms["_sysctl__hw_children"],
             "k_sysctl_hw_opt_children": syms["_sysctl__hw_optional_children"],
             "k_max_mem": syms["_max_mem"],
+            "ml_grade_binary": ml_grade_va,
             "ml_grade_binary_resume": ml_grade_va + 4,
             "exec_imgact_cputype_resume": em_cpu_va + 4,
             "load_unixthread_arm_resume": lu_cmp1_va + 4,
@@ -3663,6 +3668,19 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
         fk.encode_b(ml_grade_va, ro_syms["cave_ml_grade_binary"]),
         expected_insn=0x52800188,
         note="Accept CPU_TYPE_X86_64 in _ml_grade_binary (grade 1 natively, grade 100 when parent is translated)",
+    )
+    grade_calls = [
+        va for va in range(em_va, em_va + 0x400, 4)
+        if fk.read_u32(va) == fk.encode_b(va, ml_grade_va, link=True)
+    ]
+    if len(grade_calls) != 1:
+        raise LookupError(f"Expected 1 call of _ml_grade_binary in _exec_mach_imgact, got {len(grade_calls)}")
+    fk.patch_u32(
+        "rosetta.exec_needs_rosetta",
+        grade_calls[0],
+        fk.encode_b(grade_calls[0], ro_syms["cave_exec_grade_binary"], link=True),
+        expected_insn=fk.encode_b(grade_calls[0], ml_grade_va, link=True),
+        note="_exec_mach_imgact: refuse Intel programs with EBADARCH while Rosetta is not installed",
     )
     fk.patch_u32(
         "rosetta.fatfile_getarch_match",

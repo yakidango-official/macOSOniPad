@@ -27,7 +27,7 @@
  *      signature (0x5d) so /usr/libexec/rosetta/oahd & oahd-helper run cleanly instead of aborting
  *      on iPadOS AMFI's ENOSYS (which otherwise wedges PackageKit/system_installd behind universal
  *      packages like MRTConfigData and blocks Command Line Tools installs).
- *   9. Register hw.optional.x86_64 = 1 alongside sysctl.proc_translated.
+ *   9. Register hw.optional.x86_64 (1 for Intel programs, ENOTSUP for all others) alongside sysctl.proc_translated.
  *  10. Real 4 KiB hardware TTBR0_EL1 page tables (paired with pmap_4k_cave.c in __PPLTEXT):
  *      - Pass PMAP_CREATE_FORCE_4K_PAGES (0x10) on x86_64 exec (_load_machfile) and fork()
  *        (_vm_map_fork), create x86_64 vm_maps with page_shift=12, provide 4-level
@@ -72,6 +72,11 @@ extern int      falloc_withinit(void *p, void *cred, void *ctx, void **fpp, int 
 extern int      vnop_open(void *vp, int mode, void *ctx);
 extern int      vnode_ref_ext(void *vp, int fmode, int flags);
 extern int      vnode_lookup(const char *path, int flags, void **vpp, void *ctx);
+extern int      vnode_isreg(void *vp);
+extern void    *vnode_mount(void *vp);
+extern uint64_t vfs_flags(void *mp);
+extern void    *vfs_context_current(void);
+extern int      ml_grade_binary(uint32_t cputype, uint32_t cpusubtype, uint32_t features);
 extern void     vnode_put(void *vp);
 extern int      vn_rdwr_64(int rw, void *vp, uint64_t base, int64_t len, int64_t offset,
                            int segflg, int ioflg, void *cred, int64_t *aresid, void *p);
@@ -188,6 +193,7 @@ extern void     gettimeofday_resume(void);
 
 static const char k_rosetta_path[] = "/usr/libexec/rosetta/runtime";
 static const char k_dyld_path[]    = "/usr/lib/dyld";
+static const char k_rosetta_lib[]  = "/Library/Apple/usr/libexec/oah/libRosettaRuntime";
 static const char k_oid_name[]     = "proc_translated";
 static const char k_fmt_I[]        = "I";
 static const char k_fmt_IU[]       = "IU";
@@ -327,6 +333,19 @@ __attribute__((naked)) void cave_ml_grade_binary(void) {
     );
 }
 
+/* _exec_mach_imgact, as is_rosetta_supported() of macOS: an Intel program starts only if Rosetta is installed,
+ * otherwise exec fails with EBADARCH ("Bad CPU type in executable"). The runtime alone waits forever for an answer
+ * of oahd. */
+int cave_exec_grade_binary(uint32_t cputype, uint32_t cpusubtype, uint32_t features) {
+    int grade = ml_grade_binary(cputype, cpusubtype, features);
+    void *vp = 0;
+    if (cputype != CPU_TYPE_X86_64 || grade == 0) return grade;
+    if (vnode_lookup(k_rosetta_lib, 0, &vp, vfs_context_current()) != 0) return 0;
+    if (!vnode_isreg(vp) || (vfs_flags(vnode_mount(vp)) & 4u)) grade = 0; /* MNT_NOEXEC */
+    vnode_put(vp);
+    return grade;
+}
+
 /* Allow CPU_TYPE_X86_64 slices to reach _ml_grade_binary during unconstrained
  * fatfile_getbestarch (w25 == ~CPU_ARCH_MASK == 0x00ffffff), and treat exact
  * CPU_SUBTYPE_X86_64_ALL (3) requests (e.g. `open --arch x86_64`) as matching
@@ -379,10 +398,12 @@ __attribute__((naked)) void cave_exec_imgact_cputype_check(void) {
  * 3. sysctl.proc_translated + lazy x86_64 commpage + 47-bit x86_64 vm_map
  * ============================================================================ */
 
+/* arg2 = 1: hw.optional.x86_64, which macOS shows to Intel programs only. launchd starts displaypolicyd and other
+ * services of Intel Macs if it can read it. */
 int cave_sysctl_proc_translated(void *oidp, void *arg1, int arg2, void *req) {
     (void)arg1;
-    (void)arg2;
     int val = proc_is_translated(current_proc()) ? 1 : 0;
+    if (arg2 && !val) return 45; /* ENOTSUP */
     return sysctl_handle_int(oidp, (void *)0, val, req);
 }
 
@@ -604,10 +625,10 @@ static void rosetta_init_sysctl_once(void) {
         p++;
     }
 
-    /* hw.optional.x86_64 (CTLTYPE_INT=2, CTLFLAG_RD|KERN|LOCKED) -> 1 */
+    /* hw.optional.x86_64 (CTLTYPE_INT=2, CTLFLAG_RD|KERN|LOCKED) -> 1 for Intel programs */
     register_one_oid(blk->oids[29], (void *)k_sysctl_hw_opt_children,
                      -1, 0x80c00002u, (void *)0, 1,
-                     k_nm_opt_x86, (void *)&sysctl_handle_int, k_fmt_I);
+                     k_nm_opt_x86, (void *)&cave_sysctl_proc_translated, k_fmt_I);
 }
 
 static void rosetta_init_commpage_once(void) {
