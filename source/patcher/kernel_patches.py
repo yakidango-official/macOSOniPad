@@ -11537,6 +11537,36 @@ def patch_exec_argument_size(fk: FilesetKernel) -> None:
         fk.patch_u32(f"bsd.exec_{name}", va, insn, expected_insn=expected, note=note)
 
 
+def patch_timer_tiers(fk: FilesetKernel) -> None:
+    """Let the timers of the two lowest latency tiers fire on time, as on macOS.
+
+    iPadOS allows a delay of 10 s, so that the apps in the background do not wake the CPU. macOS allows 1 ms.
+    """
+    ms = 1000000
+    # Per tier: shift, longest delay in ns, rate limit
+    data = struct.pack(
+        "<6i6Q6I", 3, 2, 1, -2, -15, -15, ms, 5 * ms, 20 * ms, 75 * ms, 10000 * ms, 10000 * ms, 0, 0, 0, 0, 1, 1
+    )
+    hits = []
+    for name in ("__DATA", "__DATA_CONST"):
+        seg = fk.entries["com.apple.kernel"].segments.get(name)
+        if seg is None:
+            continue
+        pos = fk.buf.find(data, seg.fileoff, seg.fileoff + seg.filesize)
+        while pos != -1:
+            hits.append(fk.off_to_va(pos))
+            pos = fk.buf.find(data, pos + 1, seg.fileoff + seg.filesize)
+    if len(hits) != 1:
+        raise LookupError(f"Expected 1 table of the latency tiers, found {len(hits)}")
+    fk.patch_bytes(
+        "mach.timer_latency_tiers",
+        hits[0],
+        struct.pack("<6i6Q6I", 3, 2, 1, -2, 3, 3, ms, 5 * ms, 20 * ms, 75 * ms, ms, ms, 0, 0, 0, 0, 0, 0),
+        expected=data,
+        note="Latency tiers 4 and 5 of macOS (1 ms instead of 10 s)",
+    )
+
+
 def patch_main_stack_size(fk: FilesetKernel) -> None:
     """Give main threads the stack of a Mac: 8 MB, up to 64 MB (iPadOS: 1 MB).
 
@@ -14752,6 +14782,7 @@ def _apply_all_kernel_patches_inner(
         (patch_named_semaphores_any_team, sc_map),
         (patch_lifs_xattr_flag,),
         (patch_exec_argument_size,),
+        (patch_timer_tiers,),
     ):
         # None of them is needed to boot, so a kernel with different code is left as it is
         try:
