@@ -6243,8 +6243,8 @@ def patch_audit_and_csrctl_cave(
                     avd_wrap_b_va = wrap_va + 4
                     avd_create_va = (wrap_va + 12) + imm * 4
 
-    # Compile xnu_parity_cave.c first (cave_csrctl, cave_proc_read_task_asid, cave_avd_create_decoder, cave_sendfile) so
-    # macos_compat_cave.c stays comfortably inside the 12 KB gap.
+    # Compile xnu_parity_cave.c first (cave_csrctl, cave_proc_read_task_asid, cave_avd_create_decoder, cave_sendfile,
+    # ...) so macos_compat_cave.c stays comfortably inside the 12 KB gap.
     parity_src = cave_src.parent / "xnu_parity_cave.c"
     # Locate _task_policy_set `cmp w1, #1 ; b.ne epilogue` right after `cmp w1, #9 ; b.gt ; sub w9, w1, #8 ; cmp w9, #2 ; b.hs`
     tps_cat_va = None
@@ -6276,6 +6276,18 @@ def patch_audit_and_csrctl_cave(
     if tps_cat_va is None or tps_epi_va is None:
         raise LookupError("Could not locate _task_policy_set TASK_SUPPRESSION_POLICY hook site")
 
+    # Locate `ldr x0, [x0, #8] ; bl mac_system_check_settime ; cbnz w0, error` in settimeofday (#122)
+    settime_va = next(
+        (
+            va
+            for va in range(sc_map[122], sc_map[122] + 0x100, 4)
+            if fk.read_u32(va - 4) == 0xF9400400
+            and (fk.read_u32(va) & 0xFC000000) == 0x94000000
+            and (fk.read_u32(va + 4) & 0xFF00001F) == 0x35000000
+        ),
+        None,
+    )
+
     parity_budget = 0x700
     parity_va = fk.allocate_exec_cave(parity_budget, align=16, near_va=code_va)
     parity_code, parity_syms, parity_bss = compile_cave(
@@ -6291,6 +6303,9 @@ def patch_audit_and_csrctl_cave(
             "k_avd_create_decoder": avd_create_va,
             "task_policy_set_cat_resume": tps_cat_va + 8,
             "task_policy_set_epilogue": tps_epi_va,
+            "k_mac_system_check_settime": (
+                _extract_bl_target(fk.read_u32(settime_va), settime_va) if settime_va is not None else sc_map[0]
+            ),
         },
     )
     if len(parity_code) > parity_budget or parity_bss != 0:
@@ -6309,6 +6324,14 @@ def patch_audit_and_csrctl_cave(
         expected_insn=0x7100043F,
         note=f"Accept macOS TASK_SUPPRESSION/QOS_POLICY flavors (3,4,5,7) -> {parity_syms['cave_task_policy_set_compat']:#x}",
     )
+    if settime_va is not None:
+        fk.patch_u32(
+            "bsd.settimeofday_root_only",
+            settime_va,
+            fk.encode_b(settime_va, parity_syms["cave_check_settime"], link=True),
+            expected_insn=fk.read_u32(settime_va),
+            note=f"settimeofday() needs root or the entitlement -> {parity_syms['cave_check_settime']:#x}",
+        )
     if avd_sm_va is not None and avd_wrap_b_va is not None:
         fk.patch_bytes(
             "media.avd_create_decoder_sizes",
