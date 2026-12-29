@@ -21,6 +21,7 @@ import os
 import plistlib
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -266,6 +267,33 @@ def verify_stage_rootfs_invariants() -> None:
         f"Unexpected com.macosonipad.touch-enable ProgramArguments: {te_plist.get('ProgramArguments')}"
     )
     assert te_plist.get("KeepAlive") is True, "com.macosonipad.touch-enable must set KeepAlive=true"
+
+    # Verify com.macosonipad.applecamerad starts through the script that fetches the TrueDepth sensor patches from
+    # iPadOS (else no front camera), that the script only reads iPadOS and always ends in applecamerad
+    m_cam = re.search(
+        r'cat > "\$BTM_LD_DIR/com\.macosonipad\.applecamerad\.plist" <<\'PLIST\'\n(.*?)\nPLIST',
+        sr,
+        re.S,
+    )
+    assert m_cam, "Could not locate com.macosonipad.applecamerad.plist heredoc in stage-rootfs.sh"
+    cam_plist = plistlib.loads(m_cam.group(1).encode("utf-8"))
+    cam_script = "/usr/local/libexec/macosonipad-applecamerad.sh"
+    assert cam_plist.get("ProgramArguments") == [cam_script], (
+        f"Unexpected com.macosonipad.applecamerad ProgramArguments: {cam_plist.get('ProgramArguments')}"
+    )
+    m_cs = re.search(
+        r'cat > "\$TARGET' + re.escape(cam_script) + r'" <<\'APPLECAMERAD_SH\'\n(.*?)\nAPPLECAMERAD_SH',
+        sr,
+        re.S,
+    )
+    assert m_cs, f"Could not locate the {cam_script} heredoc in stage-rootfs.sh"
+    cam_sh = m_cs.group(1)
+    assert cam_sh.splitlines()[-1] == "exec /usr/local/bin/applecamerad.ipad", (
+        f"{cam_script} must end by becoming applecamerad"
+    )
+    mounts = re.findall(r"mount_apfs .*", cam_sh)
+    assert mounts and all("-o rdonly," in m for m in mounts), f"{cam_script} must mount iPadOS volumes read-only"
+    subprocess.run(["/bin/sh", "-n"], input=cam_sh, text=True, check=True)
 
     # Verify com.macosonipad.ipad-rotated and native RotationLock --seed (zero Python/CLT dependency)
     m_rot = re.search(
@@ -542,7 +570,6 @@ def verify_export_trie_and_bootset_invariants() -> None:
 def verify_scripts_and_copy_invariants() -> None:
     """Verify shell/Python script syntax, calm user-facing copy, and built bundle signatures."""
     import py_compile
-    import subprocess
 
     repo_root = SOURCE_DIR.parent
     shell_scripts = [repo_root / "start.sh", SOURCE_DIR / "run.sh"]

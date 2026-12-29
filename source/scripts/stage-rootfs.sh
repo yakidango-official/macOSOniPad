@@ -1683,6 +1683,49 @@ chmod 644 "$BTM_LD_DIR/com.macosonipad.audio.plist"
 
 # Stage H10ISP camera daemons (retagged iPadOS applecamerad + multi-camera CMIO extension shim)
 if [ -f "$TARGET/usr/local/bin/applecamerad.ipad" ]; then
+    # The TrueDepth sensors only start with patches signed for this very iPad. macOS has no copy of them, iPadOS
+    # keeps them on its Preboot volume. applecamerad reads them once, when it first runs after a boot.
+    cat > "$TARGET/usr/local/libexec/macosonipad-applecamerad.sh" <<'APPLECAMERAD_SH'
+#!/bin/sh
+# Copy the TrueDepth sensor patches from the iPadOS Preboot volume, then become applecamerad.
+# Without them the front camera has no picture; everything else still works, so no step here may be fatal.
+OUT=/private/var/tmp/usr   # applecamerad looks here first
+FW=standalone/firmware
+
+copy_patches() {   # copy_patches <mounted Preboot volume>
+    src="$1/$(/bin/cat "$1/active" 2>/dev/null)/usr/$FW"
+    [ -s "$src/Yonkers/YonkersPatch.DAT" ] || [ -s "$src/Savage/SavagePatch.DAT" ] || return 1
+    /bin/rm -rf "$OUT"
+    /bin/mkdir "$OUT" || return 1
+    for sensor in Yonkers Savage; do
+        /bin/mkdir -p "$OUT/$FW/$sensor"
+        /bin/cp "$src/$sensor/${sensor}Patch.DAT" "$OUT/$FW/$sensor/" &&
+            /usr/bin/logger "macosonipad-applecamerad: copied ${sensor}Patch.DAT from $2"
+    done
+}
+
+# Our own Preboot volume has the same role. Never touch it, and do nothing before the system has mounted it.
+ours=$(/sbin/mount | /usr/bin/awk '$3 == "/System/Volumes/Preboot" { sub("/dev/", "", $1); print $1 }')
+if [ -n "$ours" ]; then
+    for disk in $(/usr/sbin/ioreg -r -d 1 -c AppleAPFSVolume -l -w0 | /usr/bin/awk '
+            /\+-o /                 { if (preboot && bsd) print bsd; preboot = 0; bsd = "" }
+            /"BSD Name" = /         { split($0, part, "\""); bsd = part[4] }
+            /"Role" = .*"Preboot"/  { preboot = 1 }
+            END                     { if (preboot && bsd) print bsd }'); do
+        [ "$disk" = "$ours" ] && continue
+        mnt=$(/usr/bin/mktemp -d /private/var/run/ipados-preboot.XXXXXX) || break
+        if /sbin/mount_apfs -o rdonly,nobrowse,nosuid,nodev,noexec "/dev/$disk" "$mnt"; then
+            copy_patches "$mnt" "$disk"
+            /sbin/umount -f "$mnt"   # read-only and only used here; without -f it takes 10 s
+        fi
+        /bin/rmdir "$mnt"
+    done
+fi
+
+exec /usr/local/bin/applecamerad.ipad
+APPLECAMERAD_SH
+    maybe_chown root:wheel "$TARGET/usr/local/libexec/macosonipad-applecamerad.sh"
+    chmod 755 "$TARGET/usr/local/libexec/macosonipad-applecamerad.sh"
     cat > "$BTM_LD_DIR/com.macosonipad.applecamerad.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1692,7 +1735,7 @@ if [ -f "$TARGET/usr/local/bin/applecamerad.ipad" ]; then
     <string>com.macosonipad.applecamerad</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/local/bin/applecamerad.ipad</string>
+        <string>/usr/local/libexec/macosonipad-applecamerad.sh</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
