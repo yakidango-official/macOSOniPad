@@ -1181,6 +1181,77 @@ def patch_ppl_second_program_file(fk: FilesetKernel) -> None:
     )
 
 
+def patch_ppl_fork_split_program(fk: FilesetKernel) -> None:
+    """Keep a program executable in the child after fork() when its code is mapped in several pieces.
+
+    fork() registers the main program of the parent for the child in one piece (pmap_cs_fork_prepare) and then every
+    map entry by itself. pmap_cs_associate_internal_options takes an entry for already registered only if it is exactly
+    the main program. The code gets split as soon as one page of it differs, e.g. rewritten by arm64_dbt_cave.c: then
+    every piece collides with the main program and loses its execute right, and the child dies at its first instruction
+    ("CODESIGNING / Invalid Page", seen with the terminal helper of an Electron app). Accept a piece of the main
+    program too.
+    """
+    ppl = fk.entries["com.apple.kernel"].segments["__PPLTEXT"]
+    # x9 main region (+0x10 start, +0x18 size, +0x20 file offset), x8 its signature
+    # new mapping: x21 start, x22 size, x24 file offset, x19 signature
+    old = (
+        0xF940092A,  # ldr x10, [x9, #0x10]
+        0xEB15015F,  # cmp x10, x21
+        None,        # b.ne other
+        0xF9400D2A,  # ldr x10, [x9, #0x18]
+        0xEB16015F,  # cmp x10, x22
+        None,        # b.ne other
+        0xF9401129,  # ldr x9, [x9, #0x20]
+        0xEB18013F,  # cmp x9, x24
+        None,        # b.ne other
+        0xEB13011F,  # cmp x8, x19
+        None,        # b.ne panic
+    )
+
+    def target(va: int) -> int:
+        disp = (fk.read_u32(va) >> 5) & 0x7FFFF
+        return va + 4 * (disp - (1 << 19) if disp & (1 << 18) else disp)
+
+    hits: list[tuple[int, int]] = []
+    for va in range(ppl.vmaddr, ppl.vmaddr + ppl.filesize - 4 * len(old), 4):
+        if fk.read_u32(va) != old[0] or any(
+            fk.read_u32(va + 4 * i) != w if w is not None else (fk.read_u32(va + 4 * i) & 0xFF00001F) != 0x54000001
+            for i, w in enumerate(old)
+        ):
+            continue
+        # patch_ppl_allow_map_jit has sent the three mismatches to the code for other mappings: cmp x8, x19
+        other = target(va + 8)
+        if target(va + 20) == other and target(va + 32) == other and fk.read_u32(other) == 0xEB13011F:
+            hits.append((va, other))
+    if len(hits) != 1:
+        raise LookupError(f"Expected 1 comparison with the main program, got {len(hits)}")
+    va, other = hits[0]
+
+    def b_cond(i: int, cond: int) -> int:
+        return 0x54000000 | ((((other - va - 4 * i) >> 2) & 0x7FFFF) << 5) | cond
+
+    fk.patch_bytes(
+        "ppl.pmap_cs_piece_of_main_program",
+        va,
+        struct.pack(
+            "<11I",
+            0xA9412D2A,      # ldp  x10, x11, [x9, #0x10]
+            0xF9401129,      # ldr  x9, [x9, #0x20]
+            0xEB0A02AA,      # subs x10, x21, x10        distance from the start of the main program
+            0x8B16014C,      # add  x12, x10, x22
+            0xFA4B2182,      # ccmp x12, x11, #2, hs     does not begin before it and does not end behind it
+            b_cond(5, 0x8),  # b.hi other
+            0x8B0A0129,      # add  x9, x9, x10
+            0xEB18013F,      # cmp  x9, x24              same place in the file
+            0xFA530100,      # ccmp x8, x19, #0, eq      same signature
+            b_cond(9, 0x1),  # b.ne other
+            NOP,
+        ),
+        expected=bytes(fk.buf[fk.va_to_off(va) : fk.va_to_off(va) + 4 * len(old)]),
+        note="A piece of the main program is registered with it (code of a split program after fork())",
+    )
+
+
 def patch_amfi_launch_constraints(fk: FilesetKernel) -> None:
     """Allow macOS daemons/shims through AMFI mpo_proc_check_launch_constraints."""
     amfi = "com.apple.driver.AppleMobileFileIntegrity"
@@ -14544,6 +14615,7 @@ def _apply_all_kernel_patches_inner(
         (patch_persona_adoption,),
         (patch_iogpu_background_priority,),
         (patch_ppl_second_program_file,),
+        (patch_ppl_fork_split_program,),
         (patch_named_semaphores_any_team, sc_map),
     ):
         # None of them is needed to boot, so a kernel with different code is left as it is
