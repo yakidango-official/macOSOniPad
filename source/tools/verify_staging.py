@@ -130,6 +130,7 @@ def verify_stage_account() -> None:
         # 5. Verify SetupAssistant & MiniBuddy skip + SoftwareUpdate baseline version tracking
         sa = plistlib.loads((home / "Library/Preferences/com.apple.SetupAssistant.plist").read_bytes())
         assert sa["MiniBuddyLaunchReason"] == 0 and sa["GPOnboardingHasShown"] is True
+        assert (home / ".skipbuddy").is_file()
         assert sa["selectedFDEEscrowType"] == "DeclinedFDE"
         ulw = plistlib.loads((home / "Library/Preferences/com.apple.loginwindow.plist").read_bytes())
         assert ulw["MiniBuddyLaunch"] is False and ulw["oneTimeSSMigrationComplete"] is True

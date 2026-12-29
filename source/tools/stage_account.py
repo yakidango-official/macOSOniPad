@@ -433,6 +433,9 @@ def stage_account(
         20,
         fmt=plistlib.FMT_BINARY,
     )
+    # The login plugin MiniLauncherPlugin takes an account without this file for a new user and starts MiniBuddy
+    # (reason 13), whatever the preferences above and below say.
+    (home / ".skipbuddy").write_bytes(b"")
     # Explicitly disable MiniBuddyLaunch on the user's loginwindow prefs; when this key
     # is absent, macOS loginwindow treats the account as new and triggers MiniBuddyLaunchReason=13.
     user_lw_path = home / "Library/Preferences/com.apple.loginwindow.plist"
