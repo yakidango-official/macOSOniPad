@@ -334,14 +334,14 @@ query_iboot_version() {
 }
 
 wait_recovery() {
-    local secs="${1:-45}" i=0 m=""
-    while [ "$i" -lt "$secs" ]; do
+    # Real time, not rounds: "irecovery -q" itself waits ~10 s when no device is connected.
+    local secs="${1:-45}" m="" t0="$SECONDS"
+    while [ $((SECONDS - t0)) -lt "$secs" ]; do
         m="$("$IRECOVERY" -q 2>/dev/null | sed -n 's/^MODE: *//p' | head -1 || true)"
         if [ "$m" = "Recovery" ]; then
             return 0
         fi
         sleep 1
-        i=$((i + 1))
     done
     return 1
 }
@@ -1761,11 +1761,21 @@ cmd_guided_boot() {
             fi
         fi
 
+        printf '     Missed more than once? Change the order: unplug the RP2350 from the Mac, plug the iPad into the\n'
+        printf '     RP2350, then plug the RP2350 into the Mac (it starts, powers the iPad, and runs by itself).\n'
+
         printf '\nStep 3 of 3 — Move iPad back to your Mac DFU port:\n'
         printf '  1. As soon as the RP2350 LED turns solid green, unplug the iPad from the RP2350.\n'
         printf '  2. Plug the iPad directly back into your Mac DFU port using your USB-C to USB-C 3.0+ data cable.\n'
         printf '     (The screen stays completely black — that is normal in pwned DFU.)\n'
-        pause_enter "Press Return once the iPad is plugged back into your Mac DFU port..."
+        printf '  If the LED never turned green, the exploit missed: type r and press Return to start over.\n'
+        local led_ans=""
+        printf '\nPress Return once the iPad is plugged back into your Mac DFU port (r = LED was not green)... '
+        read -r led_ans
+        if [ "$led_ans" = "r" ] || [ "$led_ans" = "R" ]; then
+            printf '\n'
+            continue
+        fi
 
         if [ "$use_nvme" -eq 1 ]; then
             if ( cmd_boot_nvme "$set" --uart-secs "$uart_secs" ); then
@@ -1786,7 +1796,7 @@ cmd_guided_boot() {
     if [ "$mode" = "ramdisk" ]; then
         info "Waiting for ipad_ramdiskd over USB..."
         local ok=0 t=0
-        while [ "$t" -lt 20 ]; do
+        while [ "$t" -lt 90 ]; do
             if "$PYTHON" "$REPO/scripts/install-ramdisk.sh" ping >/dev/null 2>&1; then
                 ok=1
                 break
