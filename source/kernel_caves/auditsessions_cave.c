@@ -428,7 +428,7 @@ static int auditsdev_select(uint32_t dev, int which, void *wql, void *p) {
     return 0;
 }
 
-/* Register /dev/auditsessions once (called from PID 1 init_devfs_fdesc_once and lazily on first audit event) */
+/* Register /dev/auditsessions once (called from PID 1 rosetta_init_sysctl_once and lazily on first audit event) */
 void cave_auditsdev_init(void) {
     if (__atomic_exchange_n(&g_sdev_inited, 1u, __ATOMIC_ACQ_REL) != 0u) return;
     (void)sdev_ensure_state();
