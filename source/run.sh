@@ -1103,7 +1103,7 @@ cmd_rebuild() {
     "$REPO/scripts/build-bootset.sh" "$mac_set"
     verify_bootset "$rd_set"
     verify_bootset "$mac_set"
-    PYTHONPATH="$REPO" "$PYTHON" -m patcher.verify_static
+    PYTHONPATH="$REPO" "$PYTHON" -m patcher.verify_static --board "$BOARD"
     info "All bootsets built and strictly verified."
 }
 

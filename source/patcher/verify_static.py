@@ -25,12 +25,12 @@ def main() -> int:
     import argparse
     import os
 
-    from .boards import get_board, resolve_paths
+    from .boards import get_board, get_family_release, resolve_paths
     from .config import get_release_builds, get_scratch_dir
 
     ap = argparse.ArgumentParser(description="Offline static verification suite for macOSOniPad")
     ap.add_argument("--scratch", type=Path, default=None, help="Scratch directory override")
-    ap.add_argument("--board", default="j417", help="Target board key (e.g. j417, j418, j420, j421)")
+    ap.add_argument("--board", default="j417", help="Target board key (e.g. j417, j420, j320)")
     args = ap.parse_args()
 
     root = Path(__file__).resolve().parent.parent
@@ -40,12 +40,13 @@ def main() -> int:
     pname, ib, mb = get_release_builds(repo=root)
     spec = get_board(args.board)
     paths = resolve_paths(spec, scratch, profile_name=pname)
+    bb = get_family_release(spec, pname)["build"]  # iPadOS build of the board (A12X: older than the kernelcache)
     print(f"Release profile: {pname} (iPadOS {ib} + macOS {mb}) — board {spec.board} ({spec.name})")
     mac_fw = scratch / f"fw/mac_{mb}/{mb}__MacOS/Firmware"
     out_dir = root / ".cache/verify_out"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"=== 1. Patching iBSS & iBEC ({ib} {spec.iboot_tag}) ===")
+    print(f"=== 1. Patching iBSS & iBEC ({bb} {spec.iboot_tag}) ===")
     r_ibss = patch_iboot(paths["ibss"], out_dir / f"iBSS.{spec.iboot_tag}.patched.raw")
     r_ibec = patch_iboot(
         paths["ibec"], out_dir / f"iBEC.{spec.iboot_tag}.patched.raw", bootargs=DEFAULT_BOOTARGS
@@ -56,7 +57,7 @@ def main() -> int:
         f"-> cave @ {r_ibec.bootargs_cave_off:#x}"
     )
 
-    print(f"\n=== 2. Patching DeviceTree ({ib} {spec.dt_tag} -> macOS split-volume) ===")
+    print(f"\n=== 2. Patching DeviceTree ({bb} {spec.dt_tag} -> macOS split-volume) ===")
     dt_changes = patch_devicetree_for_macos(
         paths["dtree"],
         out_dir / f"DeviceTree.{spec.dt_tag}.macos.bin",

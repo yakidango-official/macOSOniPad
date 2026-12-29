@@ -33,8 +33,10 @@ iboot_tags = sorted({b.iboot_tag for b in siblings})
 dt_tags = sorted({b.dt_tag for b in siblings})
 
 paired_fam = fam.get("kernel_from_family", "")
-paired_build = paired_ver = paired_url = paired_fw_subdir = paired_dec_subdir = ""
+paired_build = paired_ver = paired_url = paired_fw_subdir = paired_dec_subdir = kernel_fw = ""
 if paired_fam:
+    # Coprocessor firmware that has to match the kernelcache (see resolve_paths in patcher/boards.py)
+    kernel_fw = " ".join(f for f in (spec.gfx_fw, spec.sio_fw, spec.ave_fw, spec.ane_fw) if f)
     p_cfg = profile["families"][paired_fam]
     paired_build = p_cfg["build"]
     paired_ver = p_cfg["version"]
@@ -59,6 +61,8 @@ for k, v in [
     ("PAIRED_URL", paired_url),
     ("PAIRED_FW_SUBDIR", paired_fw_subdir),
     ("PAIRED_DEC_SUBDIR", paired_dec_subdir),
+    ("KERNEL_FW", kernel_fw),
+    ("BOARD_ID", spec.board),
 ]:
     print(f"{k}={shlex.quote(v)}")
 PY
@@ -116,21 +120,37 @@ for dt in $DT_TAGS; do
         "$IPSW" img4 im4p extract "$IPAD_DIR/Firmware/all_flash/DeviceTree.${dt}.im4p" -o "$DEC_IPAD/DeviceTree.${dt}.bin"
 done
 
-# If this family pairs its kernelcache from another family (e.g. A12X -> A12Z), ensure that kernelcache is ready too
+# A family that boots the kernelcache of another one (A12X -> A12Z) also needs the coprocessor firmware
+# matching that kernelcache and the trustcaches of that release, because the binaries that
+# stage-rootfs.sh transplants come from there.
 if [ -n "$PAIRED_FAM" ]; then
     mkdir -p "$FW/$PAIRED_FW_SUBDIR" "$FW/dec/$PAIRED_DEC_SUBDIR"
-    if ! ls "$FW/dec/$PAIRED_DEC_SUBDIR"/kernelcache.release.*.decompressed >/dev/null 2>&1; then
-        echo "[*] Fetching paired ${PAIRED_FAM} (${PAIRED_VER} ${PAIRED_BUILD}) kernelcache for ${BOARD}..."
-        "$IPSW" extract --remote --pattern "^(BuildManifest\\.plist|kernelcache\\.release\\.[^/]+)\$" \
-            -o "$FW/$PAIRED_FW_SUBDIR" "$PAIRED_URL"
+    paired_ready() {
+        local f
         P_DIR="$(find "$FW/$PAIRED_FW_SUBDIR" -maxdepth 1 -mindepth 1 -type d -name "${PAIRED_BUILD}__*" ! -name '._*' | head -n 1)"
-        if [ -n "$P_DIR" ]; then
-            for kc in "$P_DIR"/kernelcache.release.*; do
-                [ -f "$kc" ] || continue
-                "$IPSW" kernel dec "$kc" -o "$FW/dec/$PAIRED_DEC_SUBDIR"
-            done
+        [ -n "$P_DIR" ] || return 1
+        ls "$P_DIR"/kernelcache.release.* "$P_DIR"/Firmware/*.trustcache >/dev/null 2>&1 || return 1
+        for f in $KERNEL_FW; do
+            [ -s "$P_DIR/$f" ] || return 1
+        done
+    }
+    if ! paired_ready; then
+        if [ -f "${IPAD_IPSW:-}" ] && [[ "$(basename "$IPAD_IPSW")" == *"_${PAIRED_BUILD}_"* ]]; then
+            echo "[*] Extracting paired iPadOS ${PAIRED_VER} (${PAIRED_BUILD}, ${PAIRED_FAM}) firmware for ${BOARD_ID} from local IPSW..."
+            "$IPSW" extract --pattern "$IPAD_PAT" -o "$FW/$PAIRED_FW_SUBDIR" "$IPAD_IPSW"
+        else
+            echo "[*] Extracting paired iPadOS ${PAIRED_VER} (${PAIRED_BUILD}, ${PAIRED_FAM}) firmware for ${BOARD_ID} remotely..."
+            "$IPSW" extract --remote --pattern "$IPAD_PAT" -o "$FW/$PAIRED_FW_SUBDIR" "$PAIRED_URL"
+        fi
+        if ! paired_ready; then
+            echo "Error: paired ${PAIRED_BUILD} firmware under $FW/$PAIRED_FW_SUBDIR is incomplete" >&2
+            exit 1
         fi
     fi
+    for kc in "$P_DIR"/kernelcache.release.*; do
+        [ -s "$FW/dec/$PAIRED_DEC_SUBDIR/$(basename "$kc").decompressed" ] || \
+            "$IPSW" kernel dec "$kc" -o "$FW/dec/$PAIRED_DEC_SUBDIR"
+    done
 fi
 
 # Auto-fetch proven 22G100 (iPadOS 18.6.2, iBoot-11881.140.96) iBSS/iBEC (~3 MB partial download)
