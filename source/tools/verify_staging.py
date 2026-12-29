@@ -426,8 +426,9 @@ def verify_devicetree_parity() -> None:
 
     sys.path.insert(0, str(SOURCE_DIR))
     from patcher.config import get_scratch_dir
-    from patcher.devicetree_patch import parse_adt, patch_devicetree_for_macos
+    from patcher.devicetree_patch import max_vnodes, parse_adt, patch_devicetree_for_macos
 
+    assert (max_vnodes("iPad8,9"), max_vnodes("iPad8,5")) == (131072, 66560), "kern.maxvnodes: 6 GB, 4 GB"
     scratch = get_scratch_dir(SOURCE_DIR)
     candidates = [
         scratch / "fw/dec/ipad_24C101/DeviceTree.j417ap.bin",
