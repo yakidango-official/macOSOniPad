@@ -273,9 +273,9 @@ if __name__ == "__main__":
             kfam = fc.get("kernel_from_family", s.family)
             kb = prof["families"][kfam]["build"]
             print(f"{k:6s} {s.soc:4s} {s.product:8s} {s.chip_id}/{s.board_id} {s.connector:9s} {s.ram_gb}GB  boot={fc['build']} kern={kb}  {s.name}")
-    elif len(sys.argv) == 2 and sys.argv[1] == "--a12z":
+    elif len(sys.argv) == 2 and sys.argv[1] in ("--a12z", "--a12x"):
         for k, s in BOARDS.items():
-            if s.soc == "A12Z":
+            if s.soc == sys.argv[1][2:].upper():
                 print(f"{k:6s} {s.product:8s} CPID={s.chip_id} BDID={s.board_id} iboot={s.iboot_tag:4s} dt={s.dt_tag:6s} {s.ram_gb}GB  {s.name}")
     elif len(sys.argv) == 2 and sys.argv[1] == "--detect":
         res = detect_connected_board()
@@ -299,6 +299,6 @@ if __name__ == "__main__":
         print(json.dumps({**spec.__dict__, "release": rel, **paths}, indent=2))
     else:
         raise SystemExit(
-            "Usage: python -m patcher.boards --list | --a12z | --detect | --detect-board | "
+            "Usage: python -m patcher.boards --list | --a12z | --a12x | --detect | --detect-board | "
             "--from-ids <CPID> <BDID> | --from-product <PRODUCT> | <board> <scratch_dir>"
         )

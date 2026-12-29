@@ -22,6 +22,12 @@ macOS on iPad is a community project and not affiliated with Apple. Contribution
 
 As of right now, this project supports running macOS Golden Gate 27.3.1 on iPad Pro 11-inch (A12Z). With a frontier coding agent and some patience, this project can be ported to any iPad with A12, A12X, A12Z, or A13 chip. If you've successfully ported macOS to another iPad, please [open a pull request](https://github.com/nfzerox/macOSOniPad/pulls). Contributions are welcome!
 
+The 2018 iPad Pro models (A12X) are experimental:
+- The boards are `j317`/`j318` (11-inch) and `j320`/`j321` (12.9-inch, 3rd generation), with an `x` at the end for 1 TB (`j320x`). A `j320` runs macOS, the others have only passed the offline checks.
+- They run the A12Z kernel, with the device tree, Wi-Fi, Bluetooth, and touch firmware of iPadOS 26.7.5.
+- iPadOS 27 lacks the driver of their speaker amplifiers, so the build links the one of iPadOS 26.7.5 into the kernel. If it causes a panic, set `MACOSONIPAD_SPEAKER_AMPS=0` in `source/config.env` and rebuild.
+- Their USB-C controller hangs during the exploit, and the iPad then does not charge until a force restart. The RP2350 firmware for these boards prevents this (`MACOSONIPAD_ACE_WAKE` in `source/config.env`).
+
 ### Can I use another RP2350 board instead of Waveshare RP2350-USB-A?
 
 Yes. Waveshare RP2350-USB-A is recommended because it includes a pre-wired PIO USB-A port (no soldering required), but other RP2350 boards are supported via `RP2350_BOARD=<board>` (in `source/config.env` or the environment) or `--board <board>` on `flash-rp2350`, `stick`, `build-stick`, and `flash-stick`:

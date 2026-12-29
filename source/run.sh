@@ -1828,6 +1828,8 @@ cmd_detect_board() {
         warn "No supported iPad detected over USB (checked passive IOUSB DFU/Recovery and ideviceinfo)."
         info "Supported A12Z boards:"
         PYTHONPATH="$REPO" "$PYTHON" -m patcher.boards --a12z
+        info "A12X boards (j320 boots macOS, the others are not proven on a device yet):"
+        PYTHONPATH="$REPO" "$PYTHON" -m patcher.boards --a12x
         return 1
     fi
 }
@@ -1855,6 +1857,8 @@ wizard_configure_env() {
     else
         printf 'Target iPad board (current: %s):\n' "$BOARD"
         printf '  A12Z configurations: j417 (11" Wi-Fi), j418 (11" Cellular), j420 (12.9" Wi-Fi), j421 (12.9" Cellular)\n'
+        printf '  A12X configurations: j317 (11" Wi-Fi), j318 (11" Cellular), j320 (12.9" Wi-Fi), j321 (12.9" Cellular);\n'
+        printf '                       add an x for the 1 TB models (j320x)\n'
         if ask_yes_no "Change target board?" "N"; then
             printf 'Enter board key [%s]: ' "$BOARD"
             local new_board
@@ -2059,7 +2063,8 @@ cmd_wizard_full() {
     printf 'experimental standalone USB-stick untethered mode at the end).\n'
     printf 'Stock iPadOS stays completely intact (macOS installs to its own split APFS volumes).\n\n'
     printf 'Hardware checklist:\n'
-    printf '  - iPad Pro (A12Z, 2020: 11-inch j417/j418 or 12.9-inch j420/j421)\n'
+    printf '  - iPad Pro (A12Z, 2020: 11-inch j417/j418 or 12.9-inch j420/j421;\n'
+    printf '    A12X, 2018: 11-inch j317/j318 or 12.9-inch j320/j321, only j320 is proven on a device)\n'
     printf '  - Waveshare RP2350-USB-A (or another RP2350 board via RP2350_BOARD)\n'
     printf '  - 1x USB-C to USB-C 3.0+ (5 Gbps+) data cable for Mac DFU port <-> iPad\n'
     printf '    (not the USB 2.0 charging cable included in the box — VDM DFU & serial require USB 3.0+ pins)\n'
