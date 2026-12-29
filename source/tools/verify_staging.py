@@ -373,6 +373,9 @@ def verify_stage_rootfs_invariants() -> None:
         "--seed",
     ], f"com.macosonipad.cc-seed-flashlight must use native Flashlight --seed: {cc_fl_plist.get('ProgramArguments')}"
     assert "os.utime(p, (s, s))" in sr, "stage-rootfs.sh must round Sandbox/Profiles mtimes to integer seconds"
+    assert "futimens(fd, ts)" in (SOURCE_DIR / "shims/ipad_ramdiskd.c").read_text(), (
+        "ipad_ramdiskd.c must restore the tar's file mtimes, or the rounding above is lost on the iPad"
+    )
 
     # Verify com.macosonipad.audio polls CoreAudio with --wait instead of a brittle one-shot sleep
     assert "<string>--wait</string>" in sr and "sleep 8; /usr/local/bin/set_default_audio" not in sr, (
