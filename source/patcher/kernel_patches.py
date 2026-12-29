@@ -13488,7 +13488,7 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
         )
 
     # 4. Locate `_build_path_with_parent` start (`mov x28, x25; ldrb w8, [x28, #0x54]`)
-    #    and step (`mov x28, x16; tbz w19, #1, ...`)
+    #    and step (`mov x28, x16; tbz w19, #1, ...`; the hook goes to the tbz, which every parent passes)
     bp_va = syms["_build_path_with_parent"]
     bp_start_va = None
     bp_step_va = None
@@ -13498,13 +13498,14 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
         w1 = fk.read_u32(va + 4)
         if w0 == 0xAA1903FC and w1 == 0x39415388 and bp_start_va is None:  # mov x28, x25; ldrb w8, [x28, #0x54]
             bp_start_va = va
-        if w0 == 0xAA1003FC and bp_step_va is None:  # mov x28, x16; ...; tbz w19, #1
-            if any((fk.read_u32(va + d) & 0xFFF8001F) == 0x36080013 for d in (4, 8, 12)):
-                bp_step_va = va
+        if w0 == 0xAA1003FC and (w1 & 0xFFF8001F) == 0x36080013 and bp_step_va is None:
+            bp_step_va = va + 4
     if bp_start_va is None or bp_step_va is None:
         raise LookupError(
             f"Could not locate _build_path_with_parent hooks (start={bp_start_va}, step={bp_step_va})"
         )
+    bp_step_insn = fk.read_u32(bp_step_va)
+    bp_step_nocheck_va = bp_step_va + ((((bp_step_insn >> 5) & 0x3FFF) ^ 0x2000) - 0x2000) * 4
 
     # 5. Locate `AppleAPFSVolume` in-memory Role & VolGroupUUID publishing hooks in apfs.kext:
     #    - `add x0, x8, #0x3f0` (0x910fc100) immediately before `"VolGroupUUID"` property publish
@@ -13608,7 +13609,8 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
             "k_cache_dotdot_ret": cache_dotdot_va + 4,
             "k_cache_hit_ret": cache_hit_va + 4,
             "k_buildpath_start_ret": bp_start_va + 4,
-            "k_buildpath_step_ret": bp_step_va + 4,
+            "k_buildpath_step_check": bp_step_va + 4,
+            "k_buildpath_step_nocheck": bp_step_nocheck_va,
             "k_apfs_vol_role_ret": role_load_va + 4,
             "k_apfs_vol_group_ret": vg_addr_va + 4,
             "k_apfs_vol_caps_orig": vol_caps_va + 4,
@@ -13744,7 +13746,7 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
         "vfs.firmlink_buildpath_step_hook",
         bp_step_va,
         fk.encode_b(bp_step_va, fl_syms["tramp_buildpath_step"], link=False),
-        expected_insn=0xAA1003FC,
+        expected_insn=bp_step_insn,
         note="_build_path_with_parent: map firmlink dst_vp -> src_vp on parent climb step",
     )
     fk.patch_u32(
