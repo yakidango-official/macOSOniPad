@@ -6547,11 +6547,8 @@ def patch_audit_and_csrctl_cave(
             note=f"syscall #{sc_num} -> {sym} ({syms[sym]:#x})",
         )
 
-    # 2. Retarget sysent[] for csrctl (#483), SysV semaphores (#254-256), and sendfile (#337)
+    # 2. Retarget sysent[] for csrctl (#483) and sendfile (#337)
     _retarget_sysent(fk, tbl_va, 483, parity_syms["cave_csrctl"], 3, 12, "csrctl")
-    _retarget_sysent(fk, tbl_va, 254, syms["cave_semctl"], 4, 16, "semctl")
-    _retarget_sysent(fk, tbl_va, 255, syms["cave_semget"], 3, 12, "semget")
-    _retarget_sysent(fk, tbl_va, 256, syms["cave_semop"], 3, 12, "semop")
     _retarget_sysent(fk, tbl_va, 337, parity_syms["cave_sendfile"], 6, 28, "sendfile")
     if sc_map.get(293) == sc_map.get(0):
         _retarget_sysent(fk, tbl_va, 293, syms["cave_identitysvc"], 2, 12, "identitysvc")
@@ -6616,6 +6613,7 @@ def patch_audit_and_csrctl_cave(
             break
     if p_pid_off is None:
         raise LookupError(f"Could not locate p_pid load in sys_getpid ({getpid_va:#x})")
+    sem_syms = patch_sysv_sem(fk, tbl_va, sdev_k_syms, cave_src.parent, copyin_va, copyout_va, p_pid_off)
 
     if not port_sandbox:
         fk.patch_u32(
@@ -6741,9 +6739,9 @@ def patch_audit_and_csrctl_cave(
                 "k_kalloc_data": kalloc_data_va,
                 "k_kfree_data": kfree_data_va,
                 "k_proc_ucred": proc_ucred_va,
-                "cave_semctl": syms["cave_semctl"],
-                "cave_semget": syms["cave_semget"],
-                "cave_semop": syms["cave_semop"],
+                "cave_semctl": sem_syms["cave_semctl"],
+                "cave_semget": sem_syms["cave_semget"],
+                "cave_semop": sem_syms["cave_semop"],
             },
             defines={"P_PID_OFF": f"{p_pid_off:#x}u"},
         )
@@ -14213,6 +14211,93 @@ def patch_bsd_desktop_limits(fk: FilesetKernel) -> None:
                     expected=struct.pack("<I", cur),
                     note=f"{sym_name}: {cur} -> {target_val} (macOS desktop parity)",
                 )
+
+
+def patch_sysv_sem(
+    fk: FilesetKernel,
+    tbl_va: int,
+    syms: dict[str, int],
+    cave_dir: Path,
+    copyin_va: int,
+    copyout_va: int,
+    p_pid_off: int,
+) -> dict[str, int]:
+    """Install in-kernel System V semaphores (#254 semctl, #255 semget, #256 semop), see sysv_sem_cave.c.
+
+    proc_exit() is hooked for SEM_UNDO, at its call of workq_exit(p), where bsd/kern/kern_exit.c of macOS calls
+    semexit(p).
+    """
+    names = {
+        "bsd_wakeup": "_wakeup",
+        "k_msleep": "_msleep",
+        "k_lck_grp_alloc_init": "_lck_grp_alloc_init",
+        "k_lck_mtx_alloc_init": "_lck_mtx_alloc_init",
+        "k_lck_mtx_free": "_lck_mtx_free",
+        "k_lck_mtx_lock": "_lck_mtx_lock",
+        "k_lck_mtx_unlock": "_lck_mtx_unlock",
+        "k_kalloc_data": "_kalloc_data",
+        "k_kfree_data": "_kfree_data",
+        "k_clock_get_calendar_microtime": "_clock_get_calendar_microtime",
+        "k_kauth_cred_get": "_kauth_cred_get",
+        "k_kauth_cred_ismember_gid": "_kauth_cred_ismember_gid",
+        "k_exit_resume": "_workq_exit",
+    }
+    missing = [n for n in (*names.values(), "_proc_exit") if n not in syms]
+    if missing:
+        raise LookupError(f"patch_sysv_sem missing symbols in symmap: {missing}")
+    exit_va = syms["_proc_exit"]
+    hooks = [
+        va
+        for va in range(exit_va, exit_va + 0x800, 4)
+        if fk.read_u32(va) == fk.encode_b(va, syms["_workq_exit"], link=True)
+        and (fk.read_u32(va - 4) & 0xFFE0FFFF) == 0xAA0003E0  # mov x0, xN    p
+    ]
+    if len(hooks) != 1:
+        raise LookupError(f"Expected 1 call of workq_exit in proc_exit, found {len(hooks)}")
+
+    sem_src = cave_dir / "sysv_sem_cave.c"
+    code_budget = 0xD00
+    data_budget = 0x20
+    bb = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
+    if bb is not None and "__TEXT_EXEC" in bb.segments:
+        # Place at +0x2000 of zero-rdep AppleConvergedIPCBBControl (between sysv_shm_cave and volfs_cave)
+        # and register in _allocated_caves so kextport skips these pages cleanly.
+        code_va = (bb.segments["__TEXT_EXEC"].vmaddr + 0x2000 + 15) & ~15
+        fk._allocated_caves.append((code_va, code_va + code_budget))
+        expected_zero = False
+    else:
+        code_va = fk.allocate_exec_cave(code_budget, align=16, near_va=exit_va)
+        expected_zero = True
+    data_va = fk.allocate_data_cave(data_budget, align=16)
+    code, sem_syms, bss = compile_cave(
+        sem_src,
+        code_va=code_va,
+        data_va=data_va,
+        externals={"copyin": copyin_va, "copyout": copyout_va, **{k: syms[v] for k, v in names.items()}},
+        defines={"P_PID_OFF": f"{p_pid_off:#x}u"},
+    )
+    if len(code) > code_budget or bss > data_budget:
+        raise RuntimeError(
+            f"sysv_sem_cave exceeded budget: code={len(code):#x}/{code_budget:#x}, bss={bss:#x}/{data_budget:#x}"
+        )
+    fk.patch_bytes(
+        "cave.sysv_sem_code",
+        code_va,
+        code,
+        expected=(b"\x00" * len(code)) if expected_zero else None,
+        note=f"Compiled {sem_src.name} ({len(code)} B code @ {code_va:#x}, {bss} B bss @ {data_va:#x})",
+    )
+    _retarget_sysent(fk, tbl_va, 254, sem_syms["cave_semctl"], 4, 16, "semctl")
+    _retarget_sysent(fk, tbl_va, 255, sem_syms["cave_semget"], 3, 12, "semget")
+    _retarget_sysent(fk, tbl_va, 256, sem_syms["cave_semop"], 3, 12, "semop")
+    fk.patch_u32(
+        "bsd.proc_exit_sysv_sem_undo",
+        hooks[0],
+        fk.encode_b(hooks[0], sem_syms["cave_sem_proc_exit"], link=True),
+        expected_insn=fk.read_u32(hooks[0]),
+        note=f"Take back SEM_UNDO operations when a process ends -> {sem_syms['cave_sem_proc_exit']:#x}",
+    )
+    return sem_syms
 
 
 def patch_sysv_shm(fk: FilesetKernel, tbl_va: int, sc_map: dict[int, int], cave_dir: Path) -> None:

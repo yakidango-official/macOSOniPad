@@ -557,11 +557,11 @@ static void rosetta_init_sysctl_once(void) {
     blk->shm_vals[3] = 16ULL;       /* shmseg */
     blk->shm_vals[4] = 16384ULL;    /* shmall (16384 pages) */
 
-    blk->sem_vals[0] = 16;          /* semmni (matches SEM_MAX_SETS) */
-    blk->sem_vals[1] = 256;         /* semmns (16 * 16) */
-    blk->sem_vals[2] = 32;          /* semmnu */
-    blk->sem_vals[3] = 16;          /* semmsl (matches SEM_MAX_PER_SET) */
-    blk->sem_vals[4] = 16;          /* semume */
+    blk->sem_vals[0] = 128;         /* semmni (SEM_SETS of sysv_sem_cave.c) */
+    blk->sem_vals[1] = 131072;      /* semmns (128 * 1024) */
+    blk->sem_vals[2] = 512;         /* semmnu (SEM_UNDOS) */
+    blk->sem_vals[3] = 1024;        /* semmsl (SEM_PER_SET) */
+    blk->sem_vals[4] = 512;         /* semume */
 
     /* Register kern.sysv node (KERN_SYSV = 42, CTLTYPE_NODE=1, CTLFLAG_RW|ANYBODY|KERN|LOCKED) */
     register_one_oid(blk->oids[0], (void *)k_sysctl_kern_children,
