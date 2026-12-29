@@ -1699,6 +1699,62 @@ PLIST
 maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.vm-donate.plist"
 chmod 644 "$BTM_LD_DIR/com.macosonipad.vm-donate.plist"
 
+# Two things the login account needs and that do not survive staging (a tar carries no ACLs):
+# 1. With automatic login, loginwindow creates its Metal device while it is still root (the snapshot for the login
+#    transition), and libsystem keeps root's cache folder for the life of the process. Once it runs as the user it may
+#    not enter that folder ("Failed to get cache main folder ... errno = 13"), so the lock screen compiled ~45 GPU
+#    programs again for every minute of its clock (1.5 s each time). Give the user this one subfolder.
+# 2. The "deny delete" entries that createhomedir sets on a home folder; without them Documents, Downloads, Library...
+#    can be deleted or renamed by accident.
+cat > "$TARGET/usr/local/libexec/macosonipad-login-user.sh" <<'LOGIN_USER_SH'
+#!/bin/sh
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+u=$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null) || exit 0
+id "$u" >/dev/null 2>&1 || exit 0
+
+c=$(getconf DARWIN_USER_CACHE_DIR)
+d="${c%/}/com.apple.loginwindow"
+if [ -d "$c" ] && [ ! -L "$d" ]; then
+    # A group entry: this kernel ignores ACL entries for an account with a random UUID (see stage_account.py).
+    chmod +a "group:staff allow search" "$c"
+    # What loginwindow stored as root (login window after a logout) would lock the user out again; it is only a cache.
+    [ -z "$(find "$d" ! -user "$u" 2>/dev/null | head -n 1)" ] || rm -rf "$d"
+    install -d -o "$u" -g staff -m 755 "$d" "$d/com.apple.metal" "$d/com.apple.metalfe"
+fi
+
+h=$(dscl . -read "/Users/$u" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: //p')
+if [ -d "$h" ] && [ -z "$(ls -led "$h" | sed 1d)" ]; then
+    for f in . Desktop Documents Downloads Library Library/Compositions Library/Favorites Library/FontCollections \
+             "Library/Input Methods" Library/Preferences Music Pictures Public "Public/Drop Box"; do
+        [ ! -d "$h/$f" ] || [ -L "$h/$f" ] || chmod +a "group:everyone deny delete" "$h/$f"
+    done
+    rights=list,add_file,search,delete,add_subdirectory,delete_child,readattr,writeattr,readextattr,writeextattr
+    rights=$rights,readsecurity,writesecurity,chown,file_inherit,directory_inherit
+    [ ! -d "$h/Public/Drop Box" ] || chmod +a# 1 "user:$u allow $rights" "$h/Public/Drop Box"
+fi
+exit 0
+LOGIN_USER_SH
+chmod 755 "$TARGET/usr/local/libexec/macosonipad-login-user.sh"
+maybe_chown root:wheel "$TARGET/usr/local/libexec/macosonipad-login-user.sh"
+cat > "$BTM_LD_DIR/com.macosonipad.login-user.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.macosonipad.login-user</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/libexec/macosonipad-login-user.sh</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.login-user.plist"
+chmod 644 "$BTM_LD_DIR/com.macosonipad.login-user.plist"
+
 # Stage Day-1 audio default switcher (polls CoreAudio up to 45 s until real speakers & mic appear)
 cat > "$BTM_LD_DIR/com.macosonipad.audio.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

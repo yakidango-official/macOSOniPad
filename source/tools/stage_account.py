@@ -21,7 +21,6 @@ import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from uuid import uuid4
 
 # Standard Apple /private/etc/kcpassword XOR key (11-byte repeating pattern)
 LOGIN_KEY = bytes.fromhex("7d895223d2bcddeaa3b91f")
@@ -157,7 +156,9 @@ def stage_account(
                 except Exception:
                     pass
             uid = next(c for c in range(501, 65534) if c not in used_uids)
-            guid = str(uuid4()).upper()
+            # The iPadOS kernel has no resolver for UUIDs: it knows an account only by the UUID that Libinfo derives
+            # from the uid. With a random one, ACL entries for this user (allow and deny) would have no effect.
+            guid = f"FFFFEEEE-DDDD-CCCC-BBBB-AAAA{uid:08X}"
 
         pw_bytes = password.encode("utf-8")
         salt = secrets.token_bytes(32)
@@ -457,6 +458,12 @@ def stage_account(
     siri_prefs.setdefault("UserHasDeclinedEnable", True)
     siri_prefs.setdefault("VoiceTriggerUserEnabled", False)
     _write_plist(siri_path, siri_prefs, 0o600, uid, 20, fmt=plistlib.FMT_BINARY)
+
+    # Modes as createhomedir sets them; its "deny delete" ACLs are added at startup (com.macosonipad.login-user).
+    os.chmod(home, 0o750)
+    for sub in ("Compositions", "Favorites", "FontCollections", "Input Methods", "Preferences"):
+        if (home / "Library" / sub).is_dir():
+            os.chmod(home / "Library" / sub, 0o700)
 
     _chown_tree(home, uid, 20)
 
