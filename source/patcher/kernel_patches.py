@@ -7438,6 +7438,75 @@ def patch_iogpu_protected_content(fk: FilesetKernel) -> None:
     raise LookupError(f"IOGPUDevice::initWithTask: could not find mov #2 + csel ne after {xref:#x}")
 
 
+def patch_iogpu_background_priority(fk: FilesetKernel) -> None:
+    """Let programs in the background draw with low priority, as on macOS.
+
+    runningboardd marks most helpers as background for the GPU on both systems: the panes of System
+    Settings, widgets, com.apple.WebKit.GPU for a page that is not visible. macOS runs their work with
+    low priority, iPadOS refuses it ("Insufficient Permission (to submit GPU work from background)"),
+    so charts in Settings > Battery and Storage and WebGL in such a page stayed blank.
+    The drivers differ in two constants only, the background priority of a new command queue and of a
+    query without a queue: 2 (low) on macOS, 3 (not allowed) on iPadOS.
+
+    IOGPUCommandQueue::init:
+        ldr   w8, [args, #0x400]
+        str   w8, [queue, #0x450]     -> str   x8, [queue, #0x450]  ; clears #0x454 as well
+        str   wzr, [queue, #0x454]    -> mov   w8, #2
+        mov   wN, #1
+        str   wN, [queue, #0x444]
+        movi  v0.2s, #3               -> movk  x8, #3, lsl #32
+        str   d0, [queue, #0x448]     -> str   x8, [queue, #0x448]  ; background 2, current 3 (unset)
+    IOGPUDeviceUserClient::t_check_background_app_role:
+        mov   w3, #1
+        mov   w4, #3                  -> mov   w4, #2
+        bl    IOGPUDevice::checkBackgroundAppRoleAllowed
+    """
+    bid = "com.apple.iokit.IOGPUFamily"
+    if bid not in fk.entries:
+        return
+    seg = fk.entries[bid].segments["__TEXT_EXEC"]
+    inits, checks = [], []
+    for va in range(seg.vmaddr + 20, seg.vmaddr + seg.filesize - 8, 4):
+        w = fk.read_u32(va)
+        if w == 0x0F000460:  # movi v0.2s, #3
+            i = [fk.read_u32(va + 4 * k) for k in range(-5, 2)]
+            queue, one = i[1] & 0x3E0, i[3] & 0x1F
+            if (
+                (i[0] & 0xFFFFFC1F) == 0xB9440008
+                and i[1] == 0xB9045008 | queue
+                and i[2] == 0xB904541F | queue
+                and i[3] == 0x52800020 | one
+                and i[4] == 0xB9044400 | queue | one
+                and i[6] == 0xFD022400 | queue
+                and one != 8
+            ):
+                inits.append((va, queue))
+        elif w == 0x52800023 and fk.read_u32(va + 4) == 0x52800064 and fk.read_u32(va + 8) >> 26 == 0x25:
+            checks.append(va + 4)
+    if len(inits) != 1 or len(checks) != 1:
+        raise LookupError(
+            f"IOGPUFamily background priority: expected 1 queue init and 1 query, got {len(inits)} and {len(checks)}"
+        )
+    va, queue = inits[0]
+    note = "IOGPUCommandQueue::init: background priority low (2) like macOS instead of not allowed (3)"
+    for n, (site, old, insn) in enumerate(
+        (
+            (va - 16, 0xB9045008 | queue, 0xF9022808 | queue),  # str x8, [queue, #0x450]
+            (va - 12, 0xB904541F | queue, 0x52800048),  # mov w8, #2
+            (va, 0x0F000460, 0xF2C00068),  # movk x8, #3, lsl #32
+            (va + 4, 0xFD022400 | queue, 0xF9022408 | queue),  # str x8, [queue, #0x448]
+        )
+    ):
+        fk.patch_u32(f"iokit.iogpu_background_priority_{n}", site, insn, expected_insn=old, note=note)
+    fk.patch_u32(
+        "iokit.iogpu_background_query",
+        checks[0],
+        0x52800044,  # mov w4, #2
+        expected_insn=0x52800064,
+        note="IOGPUDeviceUserClient::t_check_background_app_role: allow GPU work in the background like macOS",
+    )
+
+
 def patch_iokit_iosurface_root_name(fk: FilesetKernel) -> None:
     """Expose IOSurfaceRoot under its macOS IORegistry node name ("IOSurfaceRoot").
 
@@ -14430,6 +14499,7 @@ def _apply_all_kernel_patches_inner(
         (patch_wakeup_calendar_underflow,),
         (patch_main_stack_size,),
         (patch_persona_adoption,),
+        (patch_iogpu_background_priority,),
         (patch_named_semaphores_any_team, sc_map),
     ):
         # None of them is needed to boot, so a kernel with different code is left as it is
