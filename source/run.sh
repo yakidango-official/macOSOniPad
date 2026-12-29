@@ -266,6 +266,45 @@ else:
 PY
 }
 
+# The serial console runs over the two SBU wires, which USB 2.0 cables do not have. The chip in the cable says what
+# it is: read it from the Mac's own registry (nothing is sent to the iPad). RID 0 = the DFU port, as in macvdmtool.
+cable_is_usb2_only() {
+    "$PYTHON" - <<'PY' 2>/dev/null
+import plistlib, subprocess, sys
+
+def walk(node):
+    if isinstance(node, dict):
+        yield node
+        node = node.get("IORegistryEntryChildren", [])
+    if isinstance(node, list):
+        for child in node:
+            yield from walk(child)
+
+for port in plistlib.loads(subprocess.check_output(["ioreg", "-a", "-w0", "-l", "-r", "-c", "AppleHPM"])):
+    if port.get("RID") != 0:
+        continue
+    for node in walk(port):
+        vdos = (node.get("Metadata") or {}).get("VDOs") or []
+        if node.get("IORegistryEntryName") == "SOP'" and len(vdos) >= 4:
+            header, cable = (int.from_bytes(vdos[i], "little") for i in (0, 3))
+            # Product type 3 = passive cable; highest speed 0 = USB 2.0 only
+            sys.exit(0 if (header >> 27) & 7 == 3 and cable & 7 == 0 else 1)
+sys.exit(1)
+PY
+}
+
+# Succeeds, and says why, if the cable rules the serial console out.
+no_serial_over_usb2_cable() {
+    cable_is_usb2_only || return 1
+    warn "This USB-C cable has USB 2.0 wires only and cannot carry the serial console. macOS starts without it:"
+    warn "watch the iPad screen. For the boot log on this Mac use a USB 3 cable."
+}
+
+# Silence on the serial console (status 3) does not prove a failed boot: the iPad's screen decides.
+silent_boot_ok() {
+    [ -t 0 ] && ask_yes_no "Is the iPad starting anyway (Apple logo or text on its screen)?" "Y"
+}
+
 detect_rp2350_mode() {
     if [ -f "$PERSONAL_DIR/.rp2350_mode" ]; then
         local m
@@ -996,7 +1035,10 @@ cmd_boot_nvme() {
     fi
     assert_iboot_11881
 
-    if [ "${MACOSONIPAD_AUTO_SERIAL:-1}" = "1" ] && [ -x "$MACVDMTOOL" ]; then
+    local rc=0
+    if no_serial_over_usb2_cable; then
+        serial_ok=0
+    elif [ "${MACOSONIPAD_AUTO_SERIAL:-1}" = "1" ] && [ -x "$MACVDMTOOL" ]; then
         info "Enabling USB-C SBU UART serial console (/dev/cu.debug-console)..."
         run_sudo "$MACVDMTOOL" serial || { serial_ok=0; warn "macvdmtool serial returned non-zero (continuing)"; }
     fi
@@ -1009,7 +1051,7 @@ cmd_boot_nvme() {
 
     local log_file="$LOG_DIR/${set}-nvme-$(date +%Y%m%d-%H%M%S).log"
     info "Triggering NVMe fsboot via 'bootx' and capturing SBU UART (up to ${uart_secs}s) -> $log_file"
-    "$PYTHON" - "$IRECOVERY" "$log_file" "$uart_secs" <<'PY'
+    "$PYTHON" - "$IRECOVERY" "$log_file" "$uart_secs" <<'PY' || rc=$?
 import os, select, subprocess, sys, termios, time
 
 irec, log_path, secs = sys.argv[1], sys.argv[2], float(sys.argv[3])
@@ -1099,11 +1141,13 @@ if rc != 0:
     print(f"\n[macOSOniPad] Error: irecovery bootx exited with status {rc}", file=sys.stderr)
     sys.exit(rc)
 if total == 0:
-    print(f"\n[macOSOniPad] Error: no UART output received after bootx ({secs:.0f}s) — boot did not reach kernel serial (log: {log_path})", file=sys.stderr)
-    sys.exit(1)
+    print(f"\n[macOSOniPad] Error: no UART output received after bootx ({secs:.0f}s): the kernel hangs early, or its serial console does not reach this Mac (log: {log_path})", file=sys.stderr)
+    sys.exit(3)
 ms_str = ", ".join(milestones) if milestones else "serial-active"
 print(f"\n[macOSOniPad] Boot UART verified (milestones: {ms_str}; {total} bytes saved to {log_path})")
 PY
+    if [ "$rc" -eq 3 ] && silent_boot_ok; then rc=0; fi
+    return "$rc"
 }
 
 cmd_rebuild() {
@@ -1179,7 +1223,10 @@ cmd_boot_from_recovery() {
     wait_recovery 15 || die "iPad not detected in Recovery mode on Mac USB."
     assert_iboot_11881
 
-    if [ "${MACOSONIPAD_AUTO_SERIAL:-1}" = "1" ] && [ -x "$MACVDMTOOL" ]; then
+    local rc=0
+    if no_serial_over_usb2_cable; then
+        serial_ok=0
+    elif [ "${MACOSONIPAD_AUTO_SERIAL:-1}" = "1" ] && [ -x "$MACVDMTOOL" ]; then
         info "Enabling USB-C SBU UART serial console (/dev/cu.debug-console)..."
         run_sudo "$MACVDMTOOL" serial || { serial_ok=0; warn "macvdmtool serial returned non-zero (continuing boot)"; }
     fi
@@ -1286,7 +1333,7 @@ cmd_boot_from_recovery() {
 
     local log_file="$LOG_DIR/${set}-$(date +%Y%m%d-%H%M%S).log"
     info "[6/6] Executing bootx and capturing SBU UART (up to ${uart_secs}s; fails non-zero on panic or silent hang) -> $log_file"
-    "$PYTHON" - "$IRECOVERY" "$log_file" "$uart_secs" "$single_user" <<'PY'
+    "$PYTHON" - "$IRECOVERY" "$log_file" "$uart_secs" "$single_user" <<'PY' || rc=$?
 import os, select, subprocess, sys, termios, time
 
 irecovery, log_path, secs, single_user = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4] == "1"
@@ -1383,14 +1430,16 @@ if rc != 0:
     print(f"\n[macOSOniPad] Error: irecovery bootx exited with status {rc}", file=sys.stderr)
     sys.exit(rc)
 if total == 0:
-    print(f"\n[macOSOniPad] Error: no UART output received after bootx ({secs:.0f}s) — boot did not reach kernel serial (log: {log_path})", file=sys.stderr)
-    sys.exit(1)
+    print(f"\n[macOSOniPad] Error: no UART output received after bootx ({secs:.0f}s): the kernel hangs early, or its serial console does not reach this Mac (log: {log_path})", file=sys.stderr)
+    sys.exit(3)
 ms_str = ", ".join(milestones) if milestones else "serial-active"
 if stopped_reason:
     print(f"\n[macOSOniPad] Boot UART verified ({stopped_reason}; milestones: {ms_str}; {total} bytes saved to {log_path})")
 else:
     print(f"\n[macOSOniPad] Boot UART verified (milestones: {ms_str}; {total} bytes saved to {log_path})")
 PY
+    if [ "$rc" -eq 3 ] && silent_boot_ok; then rc=0; fi
+    return "$rc"
 }
 
 overlay_multitouch_if_needed() {
