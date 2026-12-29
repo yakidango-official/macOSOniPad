@@ -11191,6 +11191,37 @@ def patch_m68_buttons_consumer(fk: FilesetKernel) -> None:
     )
 
 
+def patch_named_semaphores_any_team(fk: FilesetKernel, sc_map: dict[int, int]) -> None:
+    """Let programs of different developers use the same named semaphore, as on macOS.
+
+    The iPadOS kernel keeps the semaphores of every team apart (psem_get_teamid), so sem_open() does not find the one
+    that a program of another team, or one without a team, has created.
+    """
+    calls = []
+    for number in (268, 270):  # sem_open, sem_unlink
+        start = sc_map[number]
+        hits = [
+            va
+            for va in range(start, start + 0x100, 4)
+            if fk.read_u32(va) >> 26 == 0x25  # bl   csproc_get_teamid
+            and fk.read_u32(va + 4) & 0xFF00001F == 0xB4000000  # cbz  x0, no team
+            and fk.read_u32(va + 8) & 0xFFFFFFE0 == 0xAA0003E0  # mov  xN, x0
+            and fk.read_u32(va + 12) >> 26 == 0x25  # bl   strlen
+            and fk.read_u32(va + 16) == 0xF1007C1F  # cmp  x0, #31              PSEMTEAMIDLEN
+        ]
+        if len(hits) != 1:
+            raise LookupError(f"Expected 1 use of the team in syscall {number}, found {len(hits)}")
+        calls += hits
+    for name, va in zip(("open", "unlink"), calls):
+        fk.patch_u32(
+            f"xnu.sem_{name}_any_team",
+            va,
+            0xD2800000,  # mov x0, #0
+            expected_insn=fk.read_u32(va),
+            note="Named semaphores are shared by the programs of all teams",
+        )
+
+
 def patch_main_stack_size(fk: FilesetKernel) -> None:
     """Give main threads the stack of a Mac: 8 MB, up to 64 MB (iPadOS: 1 MB).
 
@@ -14395,10 +14426,15 @@ def _apply_all_kernel_patches_inner(
     patch_agx_opengl_bundle(fk, gpu_core_count=gpu_core_count)
     patch_sep_xart_no_timeout(fk)
     patch_m68_buttons_consumer(fk)
-    for patch in (patch_wakeup_calendar_underflow, patch_main_stack_size, patch_persona_adoption):
+    for patch, *args in (
+        (patch_wakeup_calendar_underflow,),
+        (patch_main_stack_size,),
+        (patch_persona_adoption,),
+        (patch_named_semaphores_any_team, sc_map),
+    ):
         # None of them is needed to boot, so a kernel with different code is left as it is
         try:
-            patch(fk)
+            patch(fk, *args)
         except LookupError as e:
             print(f"  WARNING: {patch.__name__} skipped: {e}")
     patch_audio_hide_aux_devices(fk)
