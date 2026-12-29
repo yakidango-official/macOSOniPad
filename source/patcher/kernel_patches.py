@@ -13580,6 +13580,22 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
     if vget_with_fsid_va is None:
         raise LookupError("Could not locate vget_with_fsid via _mount_lookupby_volfsid")
 
+    # The path buffer: _nameidone gives its heap and the places in struct nameidata
+    nd_va = syms["_nameidone"]
+    nd = [fk.read_u32(nd_va + 4 * i) for i in range(11)]
+    if (
+        nd[0] != 0xB9415C08  # ldr w8, [x0, #0x15c]       cn_flags
+        or nd[1] != 0x37500048  # tbnz w8, #10            HASBUF
+        or nd[3] != 0xF940B801  # ldr x1, [x0, #0x170]    cn_pnbuf
+        or nd[7] != 0xB9817802  # ldrsw x2, [x0, #0x178]  cn_pnlen
+        or (nd[8] & 0x9F00001F) != 0x90000000  # adrp x0, _KHEAP_VFS_NAMEI
+        or (nd[9] & 0xFFC003FF) != 0x91000000  # add x0, x0, #...
+        or nd[10] != fk.encode_b(nd_va + 40, syms["_kfree_ext"])
+    ):
+        raise LookupError(f"Unexpected _nameidone at {nd_va:#x}: {[hex(w) for w in nd]}")
+    pages = ((nd[8] >> 5) & 0x7FFFF) << 2 | ((nd[8] >> 29) & 3)
+    namei_heap_va = ((nd_va + 32) & ~0xFFF) + (((pages ^ 0x100000) - 0x100000) << 12) + ((nd[9] >> 10) & 0xFFF)
+
     # Allocate exec + data caves in com.apple.kernel and compile firmlink_cave.c
     fl_src = cave_dir / "firmlink_cave.c"
     code_budget = 0x900
@@ -13654,9 +13670,6 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
         code_va=volfs_va,
         data_va=data_va,
         externals={
-            "k_vnode_ref": syms["_vnode_ref"],
-            "k_vnode_rele": syms["_vnode_rele"],
-            "k_vnode_get": syms["_vnode_get"],
             "k_vnode_put": syms["_vnode_put"],
             "k_vnode_getparent": syms["_vnode_getparent"],
             "k_vnode_mount": syms["_vnode_mount"],
@@ -13664,6 +13677,10 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
             "k_vnode_getattr": syms["_vnode_getattr"],
             "k_apfs_vfsop_vget": syms["_apfs_vfsop_vget"],
             "k_vget_with_fsid": vget_with_fsid_va,
+            "k_build_path": bp_va,
+            "k_kheap_namei": namei_heap_va,
+            "k_kalloc_ext": syms["_kalloc_ext"],
+            "k_kfree_ext": syms["_kfree_ext"],
             "k_kalloc_data": volfs_kalloc_data_va,
             "k_kfree_data": volfs_kfree_data_va,
             "k_copyin": syms["_copyin"],
