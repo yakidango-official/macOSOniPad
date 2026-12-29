@@ -112,9 +112,9 @@ static inline uint32_t pick_free_vreg(uint32_t *used_mask) {
     return r;
 }
 
+/* Vm has 5 bits in both forms: by element it is M:Rm (M = bit 20), the index is H:L. */
 static inline uint32_t dot_used_mask(uint32_t w) {
-    uint32_t rd = w & 31u, rn = (w >> 5) & 31u;
-    uint32_t rm = is_dot_vec(w) ? ((w >> 16) & 31u) : ((w >> 16) & 15u);
+    uint32_t rd = w & 31u, rn = (w >> 5) & 31u, rm = (w >> 16) & 31u;
     return (1u << rd) | (1u << rn) | (1u << rm);
 }
 
@@ -129,7 +129,7 @@ static uint32_t emit_dot_body(uint32_t *out, uint32_t w, uint32_t t1, uint32_t t
     if (is_dot_vec(w)) {
         src_m = (w >> 16) & 31u;
     } else {
-        uint32_t rm = (w >> 16) & 15u;
+        uint32_t rm = (w >> 16) & 31u;
         uint32_t idx = (((w >> 11) & 1u) << 1) | ((w >> 21) & 1u);
         if (!skip_dup) {
             /* DUP vT3.4S, vM.S[idx] */
@@ -281,7 +281,7 @@ uint32_t dbt_translate_page_buf(
                 int skip_d = 0;
                 if (j > 0u && is_dot_elem(cw) && is_dot_elem(orig[i + j - 1u])) {
                     uint32_t pw = orig[i + j - 1u];
-                    uint32_t crm = (cw >> 16) & 15u, prm = (pw >> 16) & 15u;
+                    uint32_t crm = (cw >> 16) & 31u, prm = (pw >> 16) & 31u;
                     uint32_t cidx = (((cw >> 11) & 1u) << 1) | ((cw >> 21) & 1u);
                     uint32_t pidx = (((pw >> 11) & 1u) << 1) | ((pw >> 21) & 1u);
                     uint32_t prd = pw & 31u;
@@ -308,7 +308,7 @@ uint32_t dbt_translate_page_buf(
                 if (any_elem) stub_buf[sp++] = enc_str_q_sp(t3, 32u);
                 if (skipped_dup[j]) {
                     uint32_t cw = orig[i + j];
-                    uint32_t crm = (cw >> 16) & 15u;
+                    uint32_t crm = (cw >> 16) & 31u;
                     uint32_t cidx = (((cw >> 11) & 1u) << 1) | ((cw >> 21) & 1u);
                     stub_buf[sp++] = 0x4E040400u | (cidx << 19) | (crm << 5) | t3;
                 }
