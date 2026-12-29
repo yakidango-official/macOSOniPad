@@ -532,6 +532,12 @@ if [ -f "$TARGET/System/Library/LaunchDaemons/com.apple.mobileactivationd.plist"
     mv "$TARGET/System/Library/LaunchDaemons/com.apple.mobileactivationd.plist" \
        "$TARGET/System/Library/LaunchDaemons/com.apple.mobileactivationd.plist.disabled"
 fi
+# launchd ignores disabled.plist for this one ("service label is in force-enabled list"). Its cleanup service would
+# mount the Update volume of iPadOS read-write, rewrite the update records there, and may even erase it.
+if [ -f "$TARGET/System/Library/LaunchDaemons/com.apple.mobile.softwareupdated.plist" ]; then
+    mv "$TARGET/System/Library/LaunchDaemons/com.apple.mobile.softwareupdated.plist" \
+       "$TARGET/System/Library/LaunchDaemons/com.apple.mobile.softwareupdated.plist.disabled"
+fi
 ABSENT_DAEMONS=()
 if [ "$CRYPTEX_MODE" != "native" ]; then
     ABSENT_DAEMONS+=("$TARGET/usr/libexec/cryptexd")

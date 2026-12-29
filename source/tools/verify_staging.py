@@ -232,6 +232,11 @@ def verify_stage_rootfs_invariants() -> None:
     assert not bad, f"Regressed disabled.plist: daemons must stay enabled: {sorted(bad)}"
     assert len(disabled_daemons) <= 7, f"disabled.plist grew unexpectedly ({len(disabled_daemons)}): {disabled_daemons}"
 
+    # launchd ignores disabled.plist for this service, which would write to the Update volume of iPadOS
+    assert 'LaunchDaemons/com.apple.mobile.softwareupdated.plist.disabled"' in sr, (
+        "stage-rootfs.sh must retire com.apple.mobile.softwareupdated.plist"
+    )
+
     # Verify absentd never replaces mobileactivationd
     assert 'ABSENT_DAEMONS=()' in sr, "ABSENT_DAEMONS must default to empty in native Cryptex mode"
     absent_block = sr.split("ABSENT_DAEMONS=(")[1].split("done")[0]

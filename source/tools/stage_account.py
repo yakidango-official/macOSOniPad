@@ -482,6 +482,9 @@ def stage_account(
     su_prefs.setdefault("LastAttemptBuildVersion", ver_build)
     su_prefs.setdefault("LastAttemptSystemVersion", ver_build)
     su_prefs["PostSuccessfulMinorUpdatePostLogOutNotification"] = False
+    # A macOS update cannot work here (the boot set is made for one build), so never load or install one by itself.
+    su_prefs.setdefault("AutomaticDownload", False)
+    su_prefs.setdefault("AutomaticallyInstallMacOSUpdates", False)
     install_dates = dict(su_prefs.get("InstallDateDictionary") or {})
     install_dates.setdefault(product_build, datetime.now(timezone.utc).replace(tzinfo=None))
     su_prefs["InstallDateDictionary"] = install_dates
