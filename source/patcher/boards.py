@@ -221,6 +221,8 @@ def resolve_paths(spec: BoardSpec, scratch_dir: Path, profile_name: str | None =
     differ for A12X, which boots the A12Z kernelcache of a newer release. The GFX, SIO, AVE and ANE
     firmware has to match the drivers in that kernelcache, so it comes from `kernel_manifest_dir`
     (same T8027 silicon). AOP and ISP firmware is specific to the board's sensors and cameras.
+    `kext_donor`, only present for such a board, is the kernelcache of its own release. It has the
+    drivers that the newer one lacks.
     """
     _pname, profile = load_release_profile(profile_name)
     fam_cfg = profile["families"][spec.family]
@@ -243,6 +245,9 @@ def resolve_paths(spec: BoardSpec, scratch_dir: Path, profile_name: str | None =
         "manifest_dir": manifest_dir,
         "kernel_manifest_dir": kernel_dir,
     }
+    if "kernel_from_family" in fam_cfg:
+        name = "kernelcache.release.*.decompressed"
+        paths["kext_donor"] = next(iter(sorted(dec.glob(name))), dec / name)
     return paths
 
 

@@ -34,7 +34,7 @@ import plistlib
 import struct
 import subprocess
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import discover_kdk_root, get_release_builds, get_scratch_dir, resolve_symmap_path
@@ -299,6 +299,7 @@ class PreparedKext:
     text_alloc_size: int  # 4KB aligned tight __TEXT size
     exec_alloc_size: int  # 4KB aligned tight __TEXT_EXEC size
     data_dc_size: int  # 16KB aligned __DATA + __DATA_CONST
+    branches: dict[int, str] = field(default_factory=dict)  # orig_va of a direct b/bl -> symbol (kext_donor)
     new_text_va: int = 0
     new_exec_va: int = 0
     new_data_va: int = 0
@@ -589,8 +590,13 @@ def _rewrite_adrp_and_vcalls(
     new_data_va: int,
     vcall_map: dict[tuple[int, int], int],
     is_text: bool = True,
+    may_grow: bool = False,
+    unmapped: list[tuple[int, int]] | None = None,
 ) -> tuple[int, int, int]:
     """Relocate ADRP instructions targeting __TEXT / __DATA / __DATA_CONST and rewrite shifted C++ vcalls.
+
+    KDK vtables only shrink on iPadOS, so a larger offset is an error unless `may_grow` is set. `unmapped`
+    collects the (offset, div) of the vcalls that `vcall_map` does not list.
 
     Returns (adrp_rewritten, vcalls_shifted, vcalls_same).
     """
@@ -794,11 +800,13 @@ def _rewrite_adrp_and_vcalls(
             if new_off is None and mo >= 0x10 and (mo - 0x10, div) in vcall_map:
                 new_off = vcall_map[(mo - 0x10, div)] + 0x10
         if new_off is None:
+            if unmapped is not None:
+                unmapped.append((mo, div))
             return edit_idx
         if new_off == mo:
             same += 1
             return edit_idx
-        if new_off > mo or (new_off & 7) != 0:
+        if (new_off > mo and not may_grow) or (new_off & 7) != 0:
             raise ValueError(f"Invalid vcall shift {mo:#x} -> {new_off:#x} (div={div:#x}) at {sect_orig_va+i*4:#x}")
 
         if edit_kind == "ldr_pre":
@@ -1429,8 +1437,12 @@ def port_kexts(
     symmap_path: Path | None = None,
     kdk_root: Path | None = None,
     verbose: bool = True,
+    donor_kc: str | Path | None = None,
 ) -> dict:
-    """Relocate and link `kext_names` into `fk` in-place."""
+    """Relocate and link `kext_names` into `fk` in-place.
+
+    `donor_kc` is an older iPadOS kernelcache with drivers that `fk` lacks (see kext_donor).
+    """
     if not kext_names:
         return {"ported": []}
     if kdk_root is None:
@@ -1728,6 +1740,17 @@ def port_kexts(
         merged = dict(shared_unambig)
         merged.update(pk.vcall_map)
         pk.vcall_map = merged
+
+    if donor_kc is not None:
+        from .kext_donor import MAX98728_AMP, prepare_donor_kext
+
+        # The kernel boots without it, so do not insist on a driver that does not fit
+        try:
+            prepared.append(
+                prepare_donor_kext(MAX98728_AMP, FilesetKernel.from_file(donor_kc), fk, symbols, verbose)
+            )
+        except LookupError as e:
+            print(f"  WARNING: the speakers will not work, their driver was left out: {e}")
 
     # Inspect stock top-level segments
     segs_by_name = fk.segments_by_name
@@ -2093,6 +2116,10 @@ def port_kexts(
                             tot_same += sm
                         sp += 80
             off += csz
+        for ova, sym in pk.branches.items():
+            fo = dst_exec_fo + (ova - e_vm)
+            link = bool(struct.unpack_from("<I", new_buf, fo)[0] >> 31)
+            struct.pack_into("<I", new_buf, fo, _encode_b(pk.new_exec_va + (ova - e_vm), symbols[sym], link=link))
 
         # AppleVPKeyStore targeted stubs for absent VirtualMac2,1 hardware/KPIs:
         #   1) _sealed_hashes_measure_cryptex: iPadOS AppleImage4 omits the 3 macOS descriptor

@@ -27,6 +27,7 @@ def main() -> int:
 
     from .boards import get_board, get_family_release, resolve_paths
     from .config import get_release_builds, get_scratch_dir
+    from .kext_donor import MAX98728_AMP
 
     ap = argparse.ArgumentParser(description="Offline static verification suite for macOSOniPad")
     ap.add_argument("--scratch", type=Path, default=None, help="Scratch directory override")
@@ -84,6 +85,7 @@ def main() -> int:
         paths["kernel"],
         out_dir / f"kernelcache.{spec.board}.macos.decompressed",
         single_volume=False,
+        donor_kc=paths.get("kext_donor"),
     )
     for p in fk.patches:
         if len(p.after) <= 8:
@@ -93,6 +95,10 @@ def main() -> int:
         else:
             print(f"  [OK] {p.name:<30s} @ {p.va:#x} ({len(p.after)} bytes)  # {p.note}")
     print(f"  corecrypto FIPS HMAC verified: {fk.verify_corecrypto_fips()}")
+    if paths.get("kext_donor"):
+        has_amps = MAX98728_AMP.bundle_id in fk.entries
+        off = "left out (MACOSONIPAD_KEXTPORT and MACOSONIPAD_SPEAKER_AMPS, which config.env sets, enable it)"
+        print(f"  Speaker amplifier driver: {'linked' if has_amps else off}")
 
     print("\nALL OFFLINE STATIC VERIFICATION CHECKS PASSED.")
     return 0

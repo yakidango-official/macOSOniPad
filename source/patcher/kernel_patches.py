@@ -14135,7 +14135,13 @@ def apply_all_kernel_patches(
     single_volume: bool = True,
     restore_ramdisk: bool = False,
     gpu_core_count: int | None = None,
+    donor_kc: str | Path | None = None,
 ) -> FilesetKernel:
+    """Patch the kernelcache `in_kc` for macOS and write it to `out_kc`.
+
+    `donor_kc` is the kernelcache of the board's own iPadOS release if it is not `in_kc`
+    (`kext_donor` in boards.resolve_paths). Drivers that `in_kc` lacks are taken from it.
+    """
     import os
     from . import kcc as _kcc
 
@@ -14143,7 +14149,7 @@ def apply_all_kernel_patches(
     _kcc._CAVE_RECORDER = cave_records
     try:
         return _apply_all_kernel_patches_inner(
-            in_kc, out_kc, cave_src, single_volume, restore_ramdisk, cave_records, gpu_core_count
+            in_kc, out_kc, cave_src, single_volume, restore_ramdisk, cave_records, gpu_core_count, donor_kc
         )
     finally:
         _kcc._CAVE_RECORDER = None
@@ -14157,6 +14163,7 @@ def _apply_all_kernel_patches_inner(
     restore_ramdisk: bool,
     cave_records: list[dict],
     gpu_core_count: int | None = None,
+    donor_kc: str | Path | None = None,
 ) -> FilesetKernel:
     import os
 
@@ -14367,8 +14374,10 @@ def _apply_all_kernel_patches_inner(
         from .config import resolve_symmap_path
 
         sym_p = resolve_symmap_path(fk.source_path)
-        kp_res = port_kexts(fk, kp_names, symmap_path=sym_p, verbose=True)
-        kp_ver = verify_kextport(fk, kp_names)
+        if os.environ.get("MACOSONIPAD_SPEAKER_AMPS", "1") != "1":
+            donor_kc = None
+        kp_res = port_kexts(fk, kp_names, symmap_path=sym_p, verbose=True, donor_kc=donor_kc)
+        kp_ver = verify_kextport(fk, kp_res["ported"])
         print(
             f"  kextport: {kp_res['ported']} "
             f"(text_used={kp_res['text_used']:#x}, exec_used={kp_res['exec_used']:#x}, "

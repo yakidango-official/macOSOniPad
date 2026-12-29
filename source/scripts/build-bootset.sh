@@ -255,6 +255,7 @@ fk = apply_all_kernel_patches(
     out / "kernelcache.raw",
     single_volume=(os.environ.get("MACOSONIPAD_VOLUME_LAYOUT", "split") != "split"),
     gpu_core_count=_gpu_cores,
+    donor_kc=paths.get("kext_donor"),
 )
 print(f"  KernelCache ({paths['kernel'].name}): {len(fk.patches)} patches applied, corecrypto FIPS={fk.verify_corecrypto_fips()}")
 (out / "BOOTARGS.txt").write_text(bootargs + "\n")
