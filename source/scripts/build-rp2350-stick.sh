@@ -785,6 +785,10 @@ PY
 patch -d "$WORK_SRC" -p1 -s --no-backup-if-mismatch < "$REPO/scripts/rp2350-stick-dfu-guide.patch"
 echo "[*] Added the LED guide for button DFU"
 
+# 3e. A12X: wake the USB-C controller while the ROM starts again, otherwise it hangs and the iPad cannot charge
+BOARD="$BOARD" MACOSONIPAD_ACE_WAKE="${MACOSONIPAD_ACE_WAKE:-auto}" \
+    "$PYTHON" "$REPO/tools/usbliter8_ace_wake.py" "$WORK_SRC"
+
 # 4. Locate Pico SDK 2.2.0, pinned Arm GNU Toolchain 15.2.rel1, and xz
 command -v xz >/dev/null 2>&1 || {
     echo "Error: 'xz' is required to compress iBSS-stick for RP2350 flash (install with: brew install xz)" >&2
