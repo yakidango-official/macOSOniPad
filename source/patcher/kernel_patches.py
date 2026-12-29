@@ -6723,8 +6723,8 @@ def patch_audit_and_csrctl_cave(
         kalloc_data_va, kfree_data_va = _find_kalloc_kfree_data(fk)
 
         msg_src = cave_src.parent / "sysv_msg_cave.c"
-        msg_budget = 0xa00
-        msg_data_budget = 0xa00
+        msg_budget = 0xb00
+        msg_data_budget = 0xb80
         msg_va = fk.allocate_exec_cave(msg_budget, align=16, near_va=code_va)
         msg_data_va = fk.allocate_data_cave(msg_data_budget, align=16)
         msg_code, msg_syms, msg_bss = compile_cave(
@@ -6734,8 +6734,14 @@ def patch_audit_and_csrctl_cave(
             externals={
                 "copyin": copyin_va,
                 "copyout": copyout_va,
-                "bsd_tsleep": io_syms["tsleep_va"],
                 "bsd_wakeup": io_syms["wakeup_va"],
+                "k_msleep": sdev_k_syms["_msleep"],
+                "k_lck_grp_alloc_init": sdev_k_syms["_lck_grp_alloc_init"],
+                "k_lck_mtx_alloc_init": sdev_k_syms["_lck_mtx_alloc_init"],
+                "k_lck_mtx_free": sdev_k_syms["_lck_mtx_free"],
+                "k_lck_mtx_lock": sdev_k_syms["_lck_mtx_lock"],
+                "k_lck_mtx_unlock": sdev_k_syms["_lck_mtx_unlock"],
+                "k_clock_get_calendar_microtime": sdev_k_syms["_clock_get_calendar_microtime"],
                 "k_kalloc_data": kalloc_data_va,
                 "k_kfree_data": kfree_data_va,
                 "k_proc_ucred": proc_ucred_va,
