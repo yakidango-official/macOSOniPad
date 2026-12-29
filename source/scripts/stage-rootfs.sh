@@ -1659,6 +1659,30 @@ PLIST
 maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.uartsh.plist"
 chmod 644 "$BTM_LD_DIR/com.macosonipad.uartsh.plist"
 
+# Turn off page donation, or the kernel stops compacting its compressed memory and the system hangs after
+# an hour or so: with kern.swap_all_apps=1 VM_swapout only empties the queue of donated segments once it
+# is larger than kern.memorystatus_swap_trigger_pages (over 1 GB), but with kern.vm_compressor=4 the
+# compactor waits as soon as four segments are queued. Only apps donate, so this has to run before login.
+cat > "$BTM_LD_DIR/com.macosonipad.vm-donate.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.macosonipad.vm-donate</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/sbin/sysctl</string>
+        <string>vm.vm_page_donate_mode=0</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.vm-donate.plist"
+chmod 644 "$BTM_LD_DIR/com.macosonipad.vm-donate.plist"
+
 # Stage Day-1 audio default switcher (polls CoreAudio up to 45 s until real speakers & mic appear)
 cat > "$BTM_LD_DIR/com.macosonipad.audio.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

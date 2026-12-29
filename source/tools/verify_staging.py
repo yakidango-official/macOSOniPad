@@ -274,6 +274,20 @@ def verify_stage_rootfs_invariants() -> None:
     )
     assert te_plist.get("KeepAlive") is True, "com.macosonipad.touch-enable must set KeepAlive=true"
 
+    # Verify com.macosonipad.vm-donate turns page donation off at startup (else the memory compactor stops, with 4 GB
+    # of RAM after about an hour)
+    m_vd = re.search(
+        r'cat > "\$BTM_LD_DIR/com\.macosonipad\.vm-donate\.plist" <<\'PLIST\'\n(.*?)\nPLIST',
+        sr,
+        re.S,
+    )
+    assert m_vd, "Could not locate com.macosonipad.vm-donate.plist heredoc in stage-rootfs.sh"
+    vd_plist = plistlib.loads(m_vd.group(1).encode("utf-8"))
+    assert vd_plist.get("ProgramArguments") == ["/usr/sbin/sysctl", "vm.vm_page_donate_mode=0"], (
+        f"Unexpected com.macosonipad.vm-donate ProgramArguments: {vd_plist.get('ProgramArguments')}"
+    )
+    assert vd_plist.get("RunAtLoad") is True, "com.macosonipad.vm-donate must set RunAtLoad=true"
+
     # Verify com.macosonipad.applecamerad starts through the script that fetches the TrueDepth sensor patches from
     # iPadOS (else no front camera), that the script only reads iPadOS and always ends in applecamerad
     m_cam = re.search(
