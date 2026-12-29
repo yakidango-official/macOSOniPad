@@ -21,7 +21,9 @@
  *   - Uses XNU COW (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) -> copyout -> R-X while sibling
  *     threads are held via task_suspend_internal / task_resume_internal: pure W^X (never RWX),
  *     file cache & other processes untouched.
- *   - Per-slab 64-bit magic header verified via copyin before reuse -> safe across vm_map recycling.
+ *   - Records are keyed by vm_map + pid version, so a recycled vm_map never matches those of a dead process:
+ *     reading a stale slab address can kill the new process (macOS 27 guard objects, EXC_BAD_ACCESS code 57).
+ *   - Per-slab 64-bit magic header verified via copyin before reuse (slab replaced by the process itself).
  *   - Appends new stubs to R-X slabs via ptov_table KVA + dc cvau + ic ialluis (never removes X).
  */
 
@@ -32,6 +34,7 @@
 extern void    *current_task(void);
 extern void    *current_proc(void);
 extern int      proc_pid(void *proc);
+extern int      proc_pidversion(void *proc);
 extern void    *get_task_map(void *task);
 extern int      mach_vm_allocate(void *map, uint64_t *addr, uint64_t size, int flags);
 extern int      mach_vm_deallocate(void *map, uint64_t addr, uint64_t size);
@@ -391,7 +394,7 @@ uint32_t dbt_translate_page_buf(
 #ifndef HOST_DBT_TEST
 
 struct dbt_slab {
-    void     *map;
+    uint64_t  owner;                      /* dbt_owner_id() */
     uint64_t  base;
     uint64_t  magic;
     uint32_t  used;
@@ -399,7 +402,7 @@ struct dbt_slab {
 };
 
 struct dbt_page_ent {
-    void     *map;
+    uint64_t  owner;                      /* dbt_owner_id() */
     uint64_t  page_va;
     uint32_t  state; /* 0=empty, 1..3=hit count, 4=DONE, 5=SKIP */
     uint32_t  pad;
@@ -518,20 +521,31 @@ static uint32_t dbt_estimate_bytes(const uint32_t *orig, uint32_t n_insns) {
     return insns * 4u;
 }
 
-static struct dbt_slab *dbt_get_slab(struct dbt_state *s, void *map, uint64_t page_va, uint32_t need_bytes) {
-    /* 1. Try existing slab for this map within B imm26 range, verified by 64-bit magic header.
+/* Identity of the current process image. The zone allocator hands the vm_map of a dead process to the next one, the
+ * pid version is new for every fork and exec. Bits 40-63 of every vm_map pointer are the same and make room for it. */
+static inline uint64_t dbt_owner_id(void *map, void *proc) {
+    return ((uint64_t)(uintptr_t)map << 24) | ((uint32_t)proc_pidversion(proc) & 0x00FFFFFFu);
+}
+
+static struct dbt_slab *dbt_get_slab(struct dbt_state *s, void *map, uint64_t owner, uint64_t page_va,
+                                     uint32_t need_bytes) {
+    /* 1. Try existing slab of this process within B imm26 range, verified by 64-bit magic header.
      * Pack stubs densely (4-byte aligned) so a single 256 KiB slab holds 200+ translated pages. */
     for (uint32_t i = 0u; i < DBT_SLAB_MAX; i++) {
         struct dbt_slab *sl = &s->slabs[i];
-        if (sl->map != map || sl->base == 0ULL) continue;
+        if (sl->base == 0ULL || (sl->owner >> 24) != (owner >> 24)) continue;
+        if (sl->owner != owner) {
+            /* Same vm_map, other process: the owner is dead. Never touch its address, only free the record. */
+            sl->base = 0ULL;
+            continue;
+        }
         if (!dbt_in_branch_range(page_va, sl->base, sl->size)) continue;
         if ((uint64_t)sl->used + (uint64_t)need_bytes > (uint64_t)sl->size) continue;
         uint64_t hdr = 0ULL;
         if (copyin(sl->base, &hdr, 8ULL) == 0 && hdr == sl->magic) {
             return sl;
         }
-        /* Stale (vm_map recycled) -> invalidate */
-        sl->map = NULL;
+        /* The process replaced this memory -> invalidate */
         sl->base = 0ULL;
     }
 
@@ -578,7 +592,7 @@ static struct dbt_slab *dbt_get_slab(struct dbt_state *s, void *map, uint64_t pa
         if (s->slabs[i].base == 0ULL) { slot = i; break; }
     }
     struct dbt_slab *sl = &s->slabs[slot];
-    sl->map   = map;
+    sl->owner = owner;
     sl->base  = found;
     sl->magic = magic;
     sl->used  = DBT_SLAB_HDR_SIZE;
@@ -586,8 +600,8 @@ static struct dbt_slab *dbt_get_slab(struct dbt_state *s, void *map, uint64_t pa
     return sl;
 }
 
-static inline uint32_t page_hash(void *map, uint64_t page_va) {
-    uint64_t h = ((uint64_t)(uintptr_t)map >> 4) ^ (page_va >> 14);
+static inline uint32_t page_hash(uint64_t owner, uint64_t page_va) {
+    uint64_t h = owner ^ (owner >> 28) ^ (page_va >> 14);
     h ^= h >> 17;
     return (uint32_t)h & (DBT_PAGE_CACHE_SZ - 1u);
 }
@@ -621,10 +635,11 @@ int arm64_dbt_try_translate(uint64_t pc, uint32_t w) {
     void *map  = task ? get_task_map(task) : NULL;
     if (!map) goto out;
 
+    uint64_t owner   = dbt_owner_id(map, proc);
     uint32_t pc_idx  = (uint32_t)((pc - page_va) >> 2);
-    struct dbt_page_ent *pe = &s->pages[page_hash(map, page_va)];
+    struct dbt_page_ent *pe = &s->pages[page_hash(owner, page_va)];
 
-    if (pe->map == map && pe->page_va == page_va) {
+    if (pe->owner == owner && pe->page_va == page_va) {
         if (pe->state == 5u) goto out; /* SKIP */
         if (pe->state < 3u) {
             /* Warmup threshold: wait until 4th trap on this page (skip one-shot cold pages) */
@@ -632,16 +647,16 @@ int arm64_dbt_try_translate(uint64_t pc, uint32_t w) {
             goto out;
         }
         if (pe->state == 4u) {
-            /* Already translated (or map recycled): re-check live instruction at pc */
+            /* Already translated: re-check live instruction at pc */
             uint32_t live_w = 0u;
             if (copyin(pc, &live_w, 4ULL) == 0 && live_w != w) {
                 rc = 1; /* Another thread already patched it! Re-execute pc. */
                 goto out;
             }
-            /* Map was recycled or page replaced -> allow re-translation */
+            /* Page replaced -> allow re-translation */
         }
     } else {
-        pe->map = map;
+        pe->owner = owner;
         pe->page_va = page_va;
         pe->state = 1u;
         goto out;
@@ -663,9 +678,9 @@ int arm64_dbt_try_translate(uint64_t pc, uint32_t w) {
 
     /* Estimate conservative stub footprint for this page before requesting a slab */
     uint32_t est_bytes = dbt_estimate_bytes(s->orig_buf, DBT_PAGE_INSNS);
-    struct dbt_slab *sl = dbt_get_slab(s, map, page_va, est_bytes);
+    struct dbt_slab *sl = dbt_get_slab(s, map, owner, page_va, est_bytes);
     if (!sl && est_bytes > 4096u) {
-        sl = dbt_get_slab(s, map, page_va, 4096u);
+        sl = dbt_get_slab(s, map, owner, page_va, 4096u);
     }
     if (!sl) {
         pe->state = 5u;
