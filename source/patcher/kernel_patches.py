@@ -11430,6 +11430,34 @@ def patch_named_semaphores_any_team(fk: FilesetKernel, sc_map: dict[int, int]) -
         )
 
 
+def patch_lifs_xattr_flag(fk: FilesetKernel) -> None:
+    """Keep the "._" files of exFAT and FAT volumes together with their files, as on macOS.
+
+    These volumes cannot store extended attributes (tags, icons, resource forks), so the kernel puts them into a file
+    "._name" and has to rename and delete it too. It does that only for file systems without VFS_TBLNATIVEXATTR. The
+    lifs driver of iPadOS sets this flag unless vfs.generic.lifs.force_vfs_xattr_emulation is 1, and reads that when it
+    is loaded, long before apfs_boot_util switches it on. The driver of macOS never sets the flag.
+    """
+    seg = fk.entries["com.apple.filesystems.lifs"].segments["__TEXT_EXEC"]
+    old = (
+        0x7100011F,  # cmp  w8, #0
+        0x528C8528,  # mov  w8, #0x6429
+        0x528C8D29,  # mov  w9, #0x6469           | VFS_TBLNATIVEXATTR
+        0x1A880128,  # csel w8, w9, w8, eq
+    )
+    data = struct.pack("<4I", *old)
+    pos = fk.buf.find(data, seg.fileoff, seg.fileoff + seg.filesize)
+    if pos == -1 or fk.buf.find(data, pos + 4, seg.fileoff + seg.filesize) != -1:
+        raise LookupError("Expected 1 choice of the flags of lifs")
+    fk.patch_u32(
+        "lifs.no_native_xattr",
+        fk.off_to_va(pos) + 8,
+        0x528C8529,  # mov w9, #0x6429
+        expected_insn=old[2],
+        note="exFAT and FAT have no extended attributes of their own: rename and delete the ._ files",
+    )
+
+
 def patch_main_stack_size(fk: FilesetKernel) -> None:
     """Give main threads the stack of a Mac: 8 MB, up to 64 MB (iPadOS: 1 MB).
 
@@ -14643,6 +14671,7 @@ def _apply_all_kernel_patches_inner(
         (patch_ppl_fork_split_program,),
         (patch_fsevent_unmount_no_wait,),
         (patch_named_semaphores_any_team, sc_map),
+        (patch_lifs_xattr_flag,),
     ):
         # None of them is needed to boot, so a kernel with different code is left as it is
         try:
