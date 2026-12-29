@@ -54,7 +54,7 @@ reload_config() {
     if [ "${1:-}" = "--reset-derived" ]; then
         unset DEVICE_MODEL IBOOT_TAG IPAD_VERSION IPAD_BUILD BOARD_IPAD_BUILD \
               MAC_VERSION MAC_BUILD IPAD_IPSW_URL BOARD_IPSW_URL MAC_IPSW_URL \
-              KDK_URL IPAD_IPSW MAC_IPSW BOOTSET_NAME RAMDISK_NAME \
+              KDK_URL IPAD_IPSW MAC_IPSW BOOTSET_NAME RAMDISK_NAME ROOTFS_TAR \
               IBSS_FALLBACK_RAW IBEC_FALLBACK_RAW PERSONAL_DIR APTICKET FILLER_IM4M
     fi
     if [ -f "$REPO/config.env" ]; then
@@ -394,7 +394,7 @@ ensure_kdk() {
 }
 
 stage_rootfs_tars() {
-    local base_tar="$SCRATCH_DIR/${RELEASE_PROFILE}-${MAC_BUILD}-ipad.tar"
+    local base_tar="${ROOTFS_TAR:-$SCRATCH_DIR/${RELEASE_PROFILE}-${MAC_BUILD}-ipad.tar}"
     local layout="${MACOSONIPAD_VOLUME_LAYOUT:-split}"
     if [ ! -s "${APTICKET:-}" ]; then
         info "Note: APTicket not fetched yet; touchscreen FUD/Multitouch.img4 will be personalized automatically during ./start.sh install after ./start.sh fetch-ticket."
@@ -405,11 +405,11 @@ stage_rootfs_tars() {
         local preboot_tar="${base_tar%.tar}.preboot.tar"
         if [ ! -s "$sys_tar" ] || [ ! -s "$data_tar" ] || [ ! -s "$preboot_tar" ]; then
             info "Staging macOS $MAC_BUILD split-volume archives (Macintosh HD / Data / Preboot) (requires sudo to preserve exact daemon ownership)..."
-            run_sudo env "PATH=$PATH" "MACOSONIPAD_VOLUME_LAYOUT=split" "$REPO/scripts/build-rootfs-tar.sh" "$base_tar"
+            run_sudo env "PATH=$PATH" "BOARD=$BOARD" "MACOSONIPAD_VOLUME_LAYOUT=split" "$REPO/scripts/build-rootfs-tar.sh" "$base_tar"
         fi
     elif [ ! -s "$base_tar" ]; then
         info "Staging macOS $MAC_BUILD rootfs archive -> $base_tar (requires sudo to preserve exact daemon ownership)..."
-        run_sudo env "PATH=$PATH" "MACOSONIPAD_VOLUME_LAYOUT=single" "$REPO/scripts/build-rootfs-tar.sh" "$base_tar"
+        run_sudo env "PATH=$PATH" "BOARD=$BOARD" "MACOSONIPAD_VOLUME_LAYOUT=single" "$REPO/scripts/build-rootfs-tar.sh" "$base_tar"
     fi
 }
 
@@ -1441,7 +1441,7 @@ cmd_install() {
             *) die "Unknown install option: $1" ;;
         esac
     done
-    local base_tar="$SCRATCH_DIR/${RELEASE_PROFILE}-${MAC_BUILD}-ipad.tar"
+    local base_tar="${ROOTFS_TAR:-$SCRATCH_DIR/${RELEASE_PROFILE}-${MAC_BUILD}-ipad.tar}"
     local kb_tar="$SCRATCH_DIR/keyboard_overlay.tar"
     local layout="${MACOSONIPAD_VOLUME_LAYOUT:-split}"
     local mac_set="${BOOTSET_NAME:-${RELEASE_PROFILE}-${BOARD}}"
@@ -1989,7 +1989,7 @@ cmd_install_rosetta() {
 }
 
 wizard_print_status() {
-    local base_tar="$SCRATCH_DIR/${RELEASE_PROFILE}-${MAC_BUILD}-ipad.tar"
+    local base_tar="${ROOTFS_TAR:-$SCRATCH_DIR/${RELEASE_PROFILE}-${MAC_BUILD}-ipad.tar}"
     local mac_set="${BOOTSET_NAME:-${RELEASE_PROFILE}-${BOARD}}"
     local rd_set="${RAMDISK_NAME:-ramdisk${IPAD_VERSION:-27.3.1}-${BOARD}}"
     local layout="${MACOSONIPAD_VOLUME_LAYOUT:-split}"
