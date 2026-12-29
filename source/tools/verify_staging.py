@@ -148,6 +148,12 @@ def verify_stage_account() -> None:
                 "SoftwareUpdateNotificationManager should remain enabled now that SUOSUBootVersion is pre-seeded"
             )
 
+        # Power Nap would turn the display on every 16 minutes; automatic sleep must stay on
+        pm = plistlib.loads((root / "Library/Preferences/com.apple.PowerManagement.plist").read_bytes())
+        assert set(pm) == {"AC Power", "Battery Power"}
+        for source, values in pm.items():
+            assert values["DarkWakeBackgroundTasks"] == 0 and values["System Sleep Timer"] == 1, (source, values)
+
         # 6. Verify stock Data permissions & no duplicate System Information.app symlink
         assert not legacy_sysinfo.exists() and not legacy_sysinfo.is_symlink(), "Legacy System Information.app symlink survived!"
         for rel, want_mode in (

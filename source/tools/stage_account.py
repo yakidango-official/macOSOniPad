@@ -484,6 +484,16 @@ def stage_account(
     su_prefs["InstallDateDictionary"] = install_dates
     _write_plist(su_plist_path, su_prefs, 0o644, 0, 0, fmt=plistlib.FMT_BINARY)
 
+    # 3c. Turn Power Nap off: every wake is a full wake with the display on here (patch_s2idle_sleep), and with Power
+    # Nap dasd asks for one every 16 minutes. The other values are the defaults of macOS, pmset writes them as well.
+    pm_path = target / "Library/Preferences/com.apple.PowerManagement.plist"
+    if not pm_path.is_file():
+        both = {"DarkWakeBackgroundTasks": 0, "Disk Sleep Timer": 10, "System Sleep Timer": 1}
+        _write_plist(pm_path, {
+            "AC Power": {**both, "Display Sleep Timer": 10, "Wake On LAN": 1},
+            "Battery Power": {**both, "Display Sleep Timer": 2, "ReduceBrightness": 1, "Wake On LAN": 0},
+        }, 0o644, 0, 0, fmt=plistlib.FMT_BINARY)
+
     # Clean up any legacy per-UID override that previously disabled SoftwareUpdateNotificationManager.
     user_disabled_path = target / f"private/var/db/com.apple.xpc.launchd/disabled.{uid}.plist"
     if user_disabled_path.is_file():
