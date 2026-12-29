@@ -11458,6 +11458,85 @@ def patch_lifs_xattr_flag(fk: FilesetKernel) -> None:
     )
 
 
+def patch_exec_argument_size(fk: FilesetKernel) -> None:
+    """Let a program get 1 MB of arguments and environment, as on macOS.
+
+    iPadOS stops at 256 KB ("Argument list too long"). The size is a constant (ARG_MAX) in the start of a program, in
+    the sysctl that `ps` reads the arguments with, and in kern.argmax. The buffers for all programs that start at the
+    same time are taken from a map of a fixed size.
+    """
+    old, new, page = 0x40000, 0x100000, 0x4000
+    ent = fk.entries["com.apple.kernel"]
+
+    def one(segs: tuple[str, ...], data: bytes, what: str) -> int:
+        hits = []
+        for name in segs:
+            seg = ent.segments.get(name)
+            pos = -1 if seg is None else fk.buf.find(data, seg.fileoff, seg.fileoff + seg.filesize)
+            while pos != -1:
+                if pos % 4 == 0:
+                    hits.append(fk.off_to_va(pos))
+                pos = fk.buf.find(data, pos + 1, seg.fileoff + seg.filesize)
+        if len(hits) != 1:
+            raise LookupError(f"ARG_MAX: expected 1 {what}, found {len(hits)}")
+        return hits[0]
+
+    execs = (33, 33, 65, 65, 129, 129, 257, 257, 513)  # programs starting at the same time, by the size of the machine
+    limits = one(("__TEXT", "__DATA_CONST"), struct.pack("<2I", old, old + page), "pair of limits")
+    map_sizes = struct.pack("<8I", *(n * (old + 2 * page) for n in execs[:8]))
+    table = one(("__TEXT", "__DATA_CONST"), map_sizes, "table of the map sizes")
+    code = ("__TEXT_EXEC",)
+    # mov w8, #0x8000; movk w8, #0x904, lsl #16; mov w9, #513
+    scale = one(code, struct.pack("<3I", 0x52900008, 0x72A12088, 0x52804029), "map size of big machines")
+    # mov w2, #0x8000; movk w2, #4, lsl #16; mov w3, #2     mach_vm_allocate_kernel(bsd_pageable_map, .., purgeable)
+    alloc = one(code, struct.pack("<3I", 0x52900002, 0x72A00082, 0x52800043), "size of a buffer")
+    # add x9, x8, #0x44, lsl #12; str x9, [x19, #0x40]; str x8, [x19, #0x78]     ip_vdata, ip_strendp
+    vdata = one(code, struct.pack("<3I", 0x91411109, 0xF9002269, 0xF9003E68), "place of the file header")
+    # sub x8, x26, #0x40, lsl #12; sub x8, x8, #1; cmn x8, #0x40, lsl #12     sysctl_procargsx: 0 < buflen <= ARG_MAX
+    procargs = one(code, struct.pack("<3I", 0xD1410348, 0xD1000508, 0xB141011F), "check in sysctl_procargsx")
+
+    seg = ent.segments["__TEXT"]
+    pos = fk.buf.find(b"\x00argmax\x00", seg.fileoff, seg.fileoff + seg.filesize)
+    if pos == -1:
+        raise LookupError("ARG_MAX: no name argmax")
+    name_ref = fk.off_to_va(pos + 1) - fk.base_va
+    oids = []
+    for name in ("__DATA", "__DATA_CONST"):
+        seg = ent.segments.get(name)
+        if seg is None:
+            continue
+        for off in range(seg.fileoff, seg.fileoff + seg.filesize - 7, 8):
+            val = struct.unpack_from("<Q", fk.buf, off)[0]
+            if val & 0x3FFFFFFF == name_ref and struct.unpack_from("<2Q", fk.buf, off - 16) == (0, old):
+                oids.append(fk.off_to_va(off) - 8)  # oid_arg1 = 0, oid_arg2 = ARG_MAX, oid_name
+    if len(oids) != 1:
+        raise LookupError(f"ARG_MAX: expected 1 sysctl argmax, found {len(oids)}")
+
+    fk.patch_bytes(
+        "bsd.exec_arg_max",
+        limits,
+        struct.pack("<2I", new, new + page),
+        expected=struct.pack("<2I", old, old + page),
+        note="Arguments and environment of a program: 1 MB as on macOS, not 256 KB",
+    )
+    fk.patch_bytes(
+        "bsd.exec_arg_map_sizes",
+        table,
+        struct.pack("<8I", *(n * (new + 2 * page) for n in execs[:8])),
+        expected=map_sizes,
+        note="Room for the arguments of all programs that start at the same time",
+    )
+    for name, va, insn, expected, note in (
+        ("arg_map_size_big", scale + 4, 0x72A42208, 0x72A12088, "The same for big machines"),
+        ("arg_buffer", alloc + 4, 0x72A00202, 0x72A00082, "Size of one buffer: 1 MB and 2 pages"),
+        ("arg_header", vdata, 0x91441109, 0x91411109, "The file header lies behind the arguments"),
+        ("procargs_size", procargs, 0xD1440348, 0xD1410348, "sysctl kern.procargs2 takes 1 MB"),
+        ("procargs_size", procargs + 8, 0xB144011F, 0xB141011F, "sysctl kern.procargs2 takes 1 MB"),
+        ("kern_argmax", oids[0], new, old, "sysctl kern.argmax, getconf ARG_MAX, xargs"),
+    ):
+        fk.patch_u32(f"bsd.exec_{name}", va, insn, expected_insn=expected, note=note)
+
+
 def patch_main_stack_size(fk: FilesetKernel) -> None:
     """Give main threads the stack of a Mac: 8 MB, up to 64 MB (iPadOS: 1 MB).
 
@@ -14672,6 +14751,7 @@ def _apply_all_kernel_patches_inner(
         (patch_fsevent_unmount_no_wait,),
         (patch_named_semaphores_any_team, sc_map),
         (patch_lifs_xattr_flag,),
+        (patch_exec_argument_size,),
     ):
         # None of them is needed to boot, so a kernel with different code is left as it is
         try:
