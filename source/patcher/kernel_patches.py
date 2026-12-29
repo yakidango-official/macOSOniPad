@@ -12523,6 +12523,7 @@ def patch_nullfs_and_nvram_boot_args(fk: FilesetKernel, cave_dir: Path) -> None:
        guard), accepting `com.apple.private.nullfs_allow` alongside root/bindfs-allow in both
        `nullfs_mount` and `nullfs_unmount`, and transparently skipping macOS's 8-byte
        `struct null_mount_conf` prefix in `nullfs_mount` `user_data`.
+       A translocated app lies in `<mount>/d`; both levels get the attributes they have on macOS.
     2. Reflects `PE_boot_args()` read-only in `IODTNVRAM::copyPropertyWithGUIDAndName` and
        `IODTNVRAM::dictionaryWithProperties` so `nvram boot-args` and `nvram -p` show the real
        active boot arguments without ever mutating `_nvramDict` or physical NOR.
@@ -12661,6 +12662,19 @@ def patch_nullfs_and_nvram_boot_args(fk: FilesetKernel, cave_dir: Path) -> None:
         if null_lookup_va is None or null_lookup_done_va is None:
             raise LookupError("Could not locate null_lookup hook site for macOS AppTranslocation /d/ root")
 
+    # 4c. Locate null_getattr behind the lower VNOP_GETATTR:
+    # `ldr x8, [x19, #0x10]; ldr x9, [x8, #8]; tbz w9, #20 (va_fsid)`.
+    getattr_hits = [
+        va
+        for va in range(nullfs_init_va, nullfs_init_va + 0x4000, 4)
+        if fk.read_u32(va) == 0xF9400A68
+        and fk.read_u32(va + 4) == 0xF9400509
+        and (fk.read_u32(va + 8) & 0xFFF8001F) == 0x36A00009
+    ]
+    null_getattr_va = getattr_hits[0] if len(getattr_hits) == 1 else None
+    if null_getattr_va is None:  # not needed to boot
+        print(f"  WARNING: null_getattr: {len(getattr_hits)} matches, apps opened in a disk image will not start")
+
     # 5. Locate `IODTNVRAM::copyPropertyWithGUIDAndName` entry & `dictionaryWithProperties` `retab`.
     nv_copy_va = syms["__ZNK9IODTNVRAM27copyPropertyWithGUIDAndNameEPKhPKc"]
     if fk.read_u32(nv_copy_va) != 0xD503237F:
@@ -12723,6 +12737,7 @@ def patch_nullfs_and_nvram_boot_args(fk: FilesetKernel, cave_dir: Path) -> None:
             "os_object_release": syms["__ZNK8OSObject7releaseEv"],
             "vnode_ref_ext": syms["_vnode_ref_ext"],
             "vnode_rele_ext": syms["_vnode_rele_ext"],
+            "vnode_mount": syms["_vnode_mount"],
             "vnode_parent": syms["_vnode_parent"],
             "vnode_getname": syms["_vnode_getname"],
             "vnode_putname": syms["_vnode_putname"],
@@ -12731,6 +12746,7 @@ def patch_nullfs_and_nvram_boot_args(fk: FilesetKernel, cave_dir: Path) -> None:
             "nullfs_init_resume": nullfs_init_va + 4,
             "null_lookup_done": null_lookup_done_va if null_lookup_done_va is not None else (nullfs_init_va + 4),
             "null_lookup_resume": (null_lookup_va + 4) if null_lookup_va is not None else (nullfs_init_va + 4),
+            "null_getattr_resume": (null_getattr_va + 4) if null_getattr_va is not None else (nullfs_init_va + 4),
             "nvram_copy_prop_resume": nv_copy_va + 4,
             "dart_fault_resume": (dart_fault_va + 4) if dart_fault_va is not None else (nv_copy_va + 4),
         },
@@ -12801,6 +12817,14 @@ def patch_nullfs_and_nvram_boot_args(fk: FilesetKernel, cave_dir: Path) -> None:
             fk.encode_b(null_lookup_va, csyms["cave_nullfs_lookup_tramp"]),
             expected_insn=0xAA1003F6,
             note="Resolve synthetic /d/<App>.app at nullfs mount root for macOS AppTranslocation",
+        )
+    if null_getattr_va is not None:
+        fk.patch_u32(
+            "nullfs.getattr_own_dirs",
+            null_getattr_va,
+            fk.encode_b(null_getattr_va, csyms["cave_nullfs_getattr_tramp"]),
+            expected_insn=0xF9400A68,
+            note="Give the nullfs mount and its synthetic `d` the attributes of macOS (realpath of a translocated app)",
         )
     if dart_fault_va is not None:
         fk.patch_u32(

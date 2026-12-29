@@ -9,7 +9,8 @@
  *    with an idempotency guard on _nullfs_init), accept macOS's
  *    `com.apple.private.nullfs_allow` entitlement alongside root/bindfs-allow
  *    in nullfs_mount & nullfs_unmount, and transparently skip macOS's 8-byte
- *    `struct null_mount_conf` prefix when present in user_data.
+ *    `struct null_mount_conf` prefix when present in user_data. The mount
+ *    itself and the `d` below it get the attributes macOS gives them.
  *
  * 2. IODTNVRAM boot-args reflection:
  *    Reflects PE_boot_args() read-only in IODTNVRAM::copyPropertyWithGUIDAndName
@@ -30,6 +31,7 @@ extern int os_dict_set_object_cstr(void *dict, const char *key, const void *obj)
 extern void os_object_release(const void *obj);
 extern int vnode_ref_ext(void *vp, int fmode, int flags);
 extern void vnode_rele_ext(void *vp, int fmode, int flags);
+extern void *vnode_mount(void *vp);
 extern void *vnode_parent(void *vp);
 extern const char *vnode_getname(void *vp);
 extern void vnode_putname(const char *name);
@@ -39,6 +41,7 @@ extern char nullfs_vfsops_sym[];
 extern void nullfs_init_resume(void);
 extern void null_lookup_done(void);
 extern void null_lookup_resume(void);
+extern void null_getattr_resume(void);
 extern void nvram_copy_prop_resume(void);
 extern void dart_fault_resume(void);
 
@@ -248,6 +251,46 @@ __attribute__((naked)) void cave_nullfs_lookup_tramp(void) {
         "b    null_lookup_done\n"
         "1:\n"
         "b    null_lookup_resume\n"
+    );
+}
+
+/* Attributes of the two levels above a translocated app, as macOS's own nullfs gives them: the mount and
+ * `d` report no name (getattrlist() then takes the one from the path) and `d` is file 3. The lower file
+ * system answers for both with the name and the number of the app. realpath() puts a path together from
+ * these names, so `<UUID>/d/<App>.app/...` had none, and LaunchServices, which registers and starts an app
+ * by it, failed with -10810: always for an app opened in a disk image, and for a new one in Downloads until it
+ * was registered there as well. */
+#define VATTR_NAME (1ull << 25)
+
+void cave_nullfs_getattr_own_dirs(void *ap) {
+    uint8_t *vp = *(uint8_t **)((uint8_t *)ap + 0x08u);
+    uint8_t *vap = *(uint8_t **)((uint8_t *)ap + 0x10u);
+    const uint8_t *mp = vnode_mount(vp);
+    if (!mp || mp[0xd4u] != 'n' || mp[0xd5u] != 'u') return;
+
+    if (!(*(const uint32_t *)(vp + 0x54u) & 1u /* VROOT */)) {
+        const uint8_t *pvp = vnode_parent(vp);
+        if (!pvp || !(*(const uint32_t *)(pvp + 0x54u) & 1u)) return;
+        const char *name = vnode_getname(vp);
+        int is_d = name && name[0] == 'd' && name[1] == '\0';
+        if (name) vnode_putname(name);
+        if (!is_d) return;
+        *(uint64_t *)(vap + 0xb0u) = 3u;  /* va_fileid */
+        *(uint64_t *)(vap + 0xb8u) = 3u;  /* va_linkid */
+    }
+    *(uint64_t *)vap &= ~VATTR_NAME;      /* va_supported */
+}
+
+/* Hooked at `ldr x8, [x19, #0x10]` in null_getattr, after the lower file system answered (x19 = ap). */
+__attribute__((naked)) void cave_nullfs_getattr_tramp(void) {
+    __asm__ volatile(
+        "stp  x29, x30, [sp, #-16]!\n"
+        "mov  x29, sp\n"
+        "mov  x0, x19\n"
+        "bl   cave_nullfs_getattr_own_dirs\n"
+        "ldp  x29, x30, [sp], #16\n"
+        "ldr  x8, [x19, #0x10]\n"
+        "b    null_getattr_resume\n"
     );
 }
 
