@@ -7073,6 +7073,7 @@ def patch_audit_and_csrctl_cave(
             "sleh_undef_prev_trampoline": ext_syms["arm64_emu_ext_trampoline"],
             "sleh_sync_clean_exit": externals["sleh_sync_clean_exit"],
             "arm64_dbt_try_translate": dbt_syms["arm64_dbt_try_translate"],
+            "ptov_table_sym": ptov_table_va,
         },
         extra_cflags=["-O2"],
     )
