@@ -1204,6 +1204,16 @@ if [ -f "$WINDOWSERVER_SB" ] && ! grep -q 'com.apple.accessories.transport-serve
     (global-name "com.apple.accessories.transport-server")|' "$WINDOWSERVER_SB"
 fi
 
+# Apple's own rule file for the HTML -> attributed string helper (stock 27.3.1 and 26.5.2) forgets the
+# icon service, which the helper reaches through WebKit's list of sharing services; 27 writes a report
+# (ExcUserFault_nsattributedstringagent-*.ips) for every such fault. Allow it as application.sb does.
+NSASA_SB="$TARGET/System/Library/Sandbox/Profiles/nsattributedstringagent.sb"
+if [ -f "$NSASA_SB" ] && ! grep -q '"com.apple.iconservices"' "$NSASA_SB"; then
+    sed -i '' 's|(global-name "com.apple.dock.server")|(global-name "com.apple.dock.server")\
+    (global-name "com.apple.iconservices")\
+    (global-name "com.apple.iconservices.store")|' "$NSASA_SB"
+fi
+
 # Note: AppleKeyStoreUserClient denials in linkd/mlhostd/contextstored/deleted are
 # identical to stock macOS (do not patch individual daemon .sb profiles for AKS).
 
@@ -2335,6 +2345,10 @@ if ! grep -q 'AppleMultitouchTimestampSyncUC' "$TARGET/System/Library/Sandbox/Pr
 fi
 if ! grep -q 'com.apple.accessories.transport-server' "$TARGET/System/Library/Sandbox/Profiles/com.apple.WindowServer.sb"; then
     echo "Verification failed: com.apple.WindowServer.sb missing com.apple.accessories.transport-server sandbox rule." >&2
+    exit 1
+fi
+if ! grep -q '"com.apple.iconservices.store"' "$TARGET/System/Library/Sandbox/Profiles/nsattributedstringagent.sb"; then
+    echo "Verification failed: nsattributedstringagent.sb missing com.apple.iconservices sandbox rule." >&2
     exit 1
 fi
 if [ -f "$TARGET/System/Library/Video/Plug-Ins/AppleVideoDecoder.bundle/Contents/MacOS/AppleVideoDecoder" ] && \
