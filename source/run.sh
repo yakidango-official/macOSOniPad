@@ -632,7 +632,19 @@ print_stick_boot_instructions() {
     else
         printf '  2. Connect the iPad to your PIO-USB breakout on %s using a short USB data cable.\n\n' "$RP2350_PIO_PINS"
     fi
-    if [ "$RP2350_LED_TYPE" = "rgb" ]; then
+    local autostart=0
+    case "$BOARD:$RP2350_BOARD" in
+        j31[78]*:waveshare_rp2350_usb_[ac]|j32[01]*:waveshare_rp2350_usb_[ac]) autostart=1 ;;
+    esac
+    if [ "$autostart" -eq 1 ]; then
+        # The recovery screen of an A12X iPad does not answer on USB behind these boards, so the LED cannot guide you
+        printf 'How to enter DFU on the 2018 iPad Pro (A12X), starting from the switched-off iPad:\n'
+        printf '  1. Shut the iPad down, unplug every cable from it, and wait 10 seconds.\n'
+        printf '  2. Hold Top + physical Vol Down (farther from the Top button) and plug the RP2350 cable in.\n'
+        printf '  3. Release Top after 4 seconds, keep holding Vol Down until the LED turns blue.\n'
+        printf '  macOS starts by itself about 15 seconds after the LED has turned green. Leave the iPad plugged in.\n'
+        printf '  If the iPad starts iPadOS instead, the exploit missed: start again at step 1.\n'
+    elif [ "$RP2350_LED_TYPE" = "rgb" ]; then
         printf 'Easiest way into DFU — let the LED guide you, starting from the iPad recovery screen:\n'
         printf '  1. Tap BOOT on the RP2350. The LED blinks amber for 3 seconds: get ready.\n'
         printf '  2. White/magenta: hold Top + physical Vol Down (farther from the Top button).\n'
@@ -642,7 +654,7 @@ print_stick_boot_instructions() {
         printf '  recovery screen (the LED flashes green while it sees the iPad there).\n\n'
         printf 'Without the recovery screen:\n'
     fi
-    print_button_dfu_instructions
+    [ "$autostart" -eq 1 ] || print_button_dfu_instructions
     if [ "$RP2350_BOARD" = "waveshare_rp2350_usb_cm" ]; then
         printf '\nOne more step on this board, when the LED blinks white after blue:\n'
         printf '  Unplug the power cable from the RP2350 for ~3 seconds (the LED must go out), then plug it\n'
